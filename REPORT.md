@@ -132,10 +132,10 @@ about 19 MB resident. The compiled backend is what would make these numbers wort
 
 **Missing.**
 - No signal handling, so the server stops only when killed. Its sockets close with the process.
-- `net.Port.of(n)` checks clean but stops under `agl run`: "not built yet in the bootstrap
-  interpreter: `.of`, a member the checker leaves untyped". `Positive.of(n)` and a package
-  refinement's `of` both run. `main` now proves the port's range with an `if` and a `let`
-  instead. See defect 2.
+- At `b01a1f6c`, `net.Port.of(n)` checked clean but stopped under `agl run`: "not built yet
+  in the bootstrap interpreter: `.of`, a member the checker leaves untyped". `main` proved
+  the port's range with an `if` and a `let` instead. Fixed at `a184b373` (#904); `port_of` is
+  back to `net.Port.of(n).ok_or(…)`. See the defects section.
 - redis-benchmark warns that it could not fetch `CONFIG`. CONFIG is out of scope.
 
 ## Stage 5: publish and subscribe
@@ -203,7 +203,7 @@ left out.
 
 `call-positional-type-duplicate` cost the most: five rounds over four stages.
 
-## Defects for aglet (each needs its own issue)
+## Defects for aglet
 
 1. **Assigning to a `var` of a std refinement loses the refinement through `and_then`, `ok_or` and `?`.** This is rejected with `contract-refinement-not-proved` ("known: any Int"):
    ```agl
@@ -223,7 +223,14 @@ left out.
    match net.Port.of(n) { Some(p) => Ok(p), None => Err(Bad) }
    ```
    stops with the same text naming `.of`. Together they point at `of` itself. The same code
-   with `Positive.of(n)` runs. A guess, not checked: defect 1 may share this root.
+   with `Positive.of(n)` runs.
+
+Both defects have one cause, confirmed at `b01a1f6c`: the checker leaves `of` untyped on a
+refinement named through a std module (`net.Port`, `http.Status`). `fn f() -> String {
+net.Port.of(80) }` checks clean. Filed as one issue:
+[koblas/aglet#903](https://github.com/koblas/aglet/issues/903). Fixed at `a184b373` (#904):
+both repros above now check clean and run, and `net.Port.of(80)` returned as a `String` is
+rejected with `type-value-mismatch`.
 
 (The stale `stream.agli` comment reported at `0c571a9e` is fixed at `b01a1f6c`.)
 

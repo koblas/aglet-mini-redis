@@ -21,14 +21,7 @@ fn port_of(text: String) -> Result<net.Port, Usage> {
   guard let Some(n) = Int.parse(text) else {
     return Err(Usage(f"bad port '{text}'"))
   }
-  // `net.Port.of(n)` checks clean but stops under `agl run`: the
-  // interpreter leaves `of` on a std refinement untyped. A guard proves
-  // the bound instead.
-  if n < 0 || n > 65535 {
-    return Err(Usage(f"bad port '{text}'"))
-  }
-  let port: net.Port = n
-  return Ok(port)
+  return net.Port.of(n).ok_or(Usage(f"bad port '{text}'"))
 }
 
 fn limit_of(text: String) -> Result<Positive, Usage> {
