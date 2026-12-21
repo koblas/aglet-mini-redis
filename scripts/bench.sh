@@ -1,7 +1,7 @@
 #!/bin/bash
 # Benchmarks one running server with redis-benchmark, as the issue asks:
 # SET and GET at 1, 50 and 1000 connections, with p50 and p99 latency, then
-# resident memory idle, per idle connection, and at peak under load.
+# resident memory idle, per idle connection (of 200), and at peak under load.
 #
 #   scripts/bench.sh LABEL PORT PID [extra redis-benchmark args]
 #
@@ -30,18 +30,23 @@ watch_peak &
 watcher=$!
 
 idle=$(rss_kb)
-# 1000 idle connections, held for two seconds.
+# 200 idle connections, each answering one PING so it is known to be
+# accepted, held for three seconds. 200 stays under tokio-rs/mini-redis's
+# 250-connection cap and under AGL's 1024-task limit.
+answered_file="${TMPDIR:-/tmp}/bench-answered.$$"
 python3 -I -c '
 import socket, sys, time
-port = int(sys.argv[1])
-socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(1000)]
-time.sleep(2)
-print("held", len(socks), file=sys.stderr)
-' "$port" 2>/dev/null &
+socks = [socket.create_connection(("127.0.0.1", int(sys.argv[1]))) for _ in range(200)]
+for s in socks: s.sendall(b"*1\r\n$4\r\nPING\r\n")
+print(sum(1 for s in socks if s.recv(16).startswith(b"+PONG")), flush=True)
+time.sleep(3)
+' "$port" > "$answered_file" 2>/dev/null &
 holder=$!
-sleep 1.5
+sleep 2
 held=$(rss_kb)
 wait "$holder"
+answered=$(cat "$answered_file")
+rm -f "$answered_file"
 
 for cfg in "1 20000" "50 100000" "1000 100000"; do
   set -- $cfg
@@ -54,4 +59,4 @@ kill "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null
 peak=$(cat "${TMPDIR:-/tmp}/bench-peak.$$")
 rm -f "${TMPDIR:-/tmp}/bench-peak.$$"
-echo "$label memory idle_kb=$idle per_idle_conn_bytes=$(( (held - idle) * 1024 / 1000 )) peak_kb=$peak"
+echo "$label memory idle_kb=$idle per_idle_conn_bytes=$(( (held - idle) * 1024 / 200 )) answered=$answered/200 peak_kb=$peak"

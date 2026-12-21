@@ -252,6 +252,42 @@ connections at 250. Against the full script it differs from Redis in three ways:
 EX/PX, an unknown command, PUBLISH and one subscriber) on keys of its own. Redis, AGL built at
 `f619765b`, Go and Rust give the same 38 lines.
 
+**Four-way benchmark.** `scripts/bench.sh`: redis-benchmark SET and GET, 20,000 requests at 1
+connection and 100,000 at 50 and 1,000, one run each, client on the same laptop (10 cores).
+Redis 8.12.2 ran as a fresh `redis-server`; AGL is the `agl build` binary at `f619765b`; Go is
+built with Go 1.27.4; Rust is tokio-rs/mini-redis `--release`. **The machine was not quiet:**
+the 1-minute load average was 18 at the start and 16 at the end, from another build. A repeat
+of Rust's 50-connection rows gave 81,000 instead of 71,000, so read differences under about 15%
+as noise. Requests per second, with p50 / p99 latency in ms:
+
+| Connections | Command | Redis 8.12.2 | AGL built | Go | Rust |
+| --- | --- | --- | --- | --- | --- |
+| 1 | SET | 32,573 (0.03 / 0.06) | 12,165 (0.08 / 0.14) | 28,450 (0.03 / 0.06) | 25,773 (0.03 / 0.12) |
+| 1 | GET | 33,003 (0.02 / 0.06) | 12,203 (0.08 / 0.14) | 29,197 (0.03 / 0.06) | 32,680 (0.03 / 0.06) |
+| 50 | SET | 106,270 (0.31 / 0.72) | 11,770 (3.9 / 10.8) | 78,064 (0.38 / 0.65) | 70,822 (0.37 / 1.32) |
+| 50 | GET | 108,932 (0.26 / 0.71) | 11,943 (3.8 / 10.6) | 77,459 (0.38 / 0.64) | 72,046 (0.37 / 1.20) |
+| 1,000 | SET | 113,766 (4.4 / 16.7) | Stops: task limit | 77,101 (6.7 / 17.1) | Fails: 250 cap |
+| 1,000 | GET | 107,875 (5.0 / 19.7) | Stops: task limit | 77,459 (6.7 / 20.8) | Fails: 250 cap |
+
+| Memory (resident) | Redis 8.12.2 | AGL built | Go | Rust |
+| --- | --- | --- | --- | --- |
+| Idle | 7.0 MB | 2.1 MB | 5.4 MB | 3.3 MB |
+| Per idle connection (200 held) | 20 KB | 79 KB | 31 KB | 15 KB |
+| Peak during the benchmark | 26.6 MB | 20.4 MB (to 50 connections) | 52.0 MB | 7.0 MB (to 50 connections) |
+
+- With one connection Go and Rust run at 79–99% of Redis. AGL runs at 37%, and its latency
+  is about 2.5 times theirs.
+- At 50 connections Go and Rust reach 65–75% of Redis. AGL stays at 11,800–11,900, the
+  ceiling filed as [koblas/aglet#911](https://github.com/koblas/aglet/issues/911).
+- At 1,000 connections the built AGL server stops with "trap OutOfMemory: more than 1024
+  tasks at once" (`MAX_TASKS` in the aglet runtime's scheduler). Each connection takes at
+  least two tasks, its session and the reader `g.chunks` starts, so the server holds about 500
+  connections at most.
+- tokio-rs/mini-redis waits for a free slot before it accepts a 251st connection.
+  redis-benchmark gets "Broken pipe" and stops. Go has no limit.
+- AGL's memory per idle connection is the largest, 79 KB against Go's 31 KB, while its
+  idle server is the smallest.
+
 ## Diagnostics that cost a round
 
 The model here was Claude, writing from this issue with `agl guide` read first. About 30 checker
@@ -369,6 +405,6 @@ agl test --explore 300
 agl run -- --port 6390 --maxkeys 1000
 scripts/behaviour.sh 6390 > mini.out   # and again against redis-server, then diff
 scripts/behaviour.sh 6390 core         # the subset tokio-rs/mini-redis implements
-scripts/bench.sh agl 6390 PID          # throughput, p50/p99 and memory; quiet machine only
+scripts/bench.sh agl 6390 PID          # throughput, p50/p99 and memory; best on a quiet machine
 (cd go && go test -race ./... && go run ./cmd/miniredis --port 6393)
 ```
