@@ -1,0 +1,116 @@
+module miniredis
+
+import std.bytes
+import std.net
+import std.stream
+
+fn limited(n: Positive) -> Db {
+  limited_db(Some(n))
+}
+
+fn write(db: mut Db, key: String) -> Frame {
+  apply(mut db, Put(key: key.to_bytes(), value: key.to_bytes(), expiry: None), now: 0)
+}
+
+fn read(db: mut Db, key: String) -> Frame {
+  apply(mut db, Get(key.to_bytes()), now: 0)
+}
+
+fn names(db: Db) -> List<String> {
+  db.data.keys()
+    .map(fn(k) { k.to_string().or("?") })
+}
+
+fn test_a_new_key_past_the_limit_evicts_the_oldest(t: Test) {
+  var db = limited(2)
+  let _ = write(mut db, "a")
+  let _ = write(mut db, "b")
+  let _ = write(mut db, "c")
+  t.equal(names(db), want: ["b", "c"])
+}
+
+// A GET counts as use: the key read last survives.
+fn test_get_refreshes_a_key(t: Test) {
+  var db = limited(2)
+  let _ = write(mut db, "a")
+  let _ = write(mut db, "b")
+  t.equal(read(mut db, "a"), want: Bulk("a".to_bytes()))
+  let _ = write(mut db, "c")
+  t.equal(names(db), want: ["a", "c"])
+}
+
+// Overwriting a key does not evict another.
+fn test_overwrite_does_not_evict(t: Test) {
+  var db = limited(2)
+  let _ = write(mut db, "a")
+  let _ = write(mut db, "b")
+  let _ = write(mut db, "a")
+  t.equal(names(db), want: ["a", "b"])
+  let _ = write(mut db, "c")
+  t.equal(names(db), want: ["a", "c"])
+}
+
+// EXISTS and TTL do not count as use, as in Redis.
+fn test_exists_does_not_refresh(t: Test) {
+  var db = limited(2)
+  let _ = write(mut db, "a")
+  let _ = write(mut db, "b")
+  let _ = apply(mut db, Exists(keys(["a"])), now: 0)
+  let _ = apply(mut db, Ttl("a".to_bytes()), now: 0)
+  let _ = write(mut db, "c")
+  t.equal(names(db), want: ["b", "c"])
+}
+
+// Under any mix of SET and GET the keyspace never passes its limit, and
+// what it holds is exactly the most recently used keys: checked against
+// a plain list kept in order of use.
+fn test_matches_a_model(t: Test) {
+  t.forall<List<(Bool, UInt8)>>(fn(each, steps) {
+    var db = limited(3)
+    var model: List<String> = []
+    for (is_set, n) in steps {
+      let key = f"k{n % 5}"
+      let present = model.contains(key)
+      if is_set || present {
+        model = model.filter(fn(k) { k != key })
+        model.push(key)
+        if model.len() > 3 {
+          let _ = model.remove(0)
+        }
+      }
+      let _ = if is_set { write(mut db, key) } else { read(mut db, key) }
+      each.check(that: db.data.len() <= 3, reason: "over the limit")
+      each.equal(db.recency.len(), want: db.data.len())
+    }
+    each.equal(names(db), want: model.sort())
+  })
+}
+
+// Through the server: started with a limit of two keys.
+fn test_the_server_evicts(t: Test) -> Result<(), net.Error | Cancelled> {
+  let listener = t.io.net.listen(host: host, port: port)?
+  let got = t.io
+    .group(fn(g) -> Result<List<Frame>, net.Error | stream.Error | ProtocolError | Cancelled> {
+      let server = g.spawn(fn(sio) { serve_limited(sio, take listener, max_keys: Some(2)) })
+      let wire = bytes.concat(
+        [
+          ask(["SET", "a", "1"]),
+          ask(["SET", "b", "2"]),
+          ask(["GET", "a"]),
+          ask(["SET", "c", "3"]),
+          ask(["EXISTS", "a", "b", "c"]),
+          ask(["GET", "b"]),
+        ],
+      )
+      let replies = client(g.io, [wire], 6)
+      server.cancel()
+      return replies
+    })
+  t.equal(
+    got,
+    want: Ok(
+      [Simple("OK"), Simple("OK"), Bulk("1".to_bytes()), Simple("OK"), Integer(2), NullBulk],
+    ),
+  )
+  return Ok(())
+}

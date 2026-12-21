@@ -1,0 +1,194 @@
+module miniredis
+
+// A stored value, the time it expires, in milliseconds on the server's
+// clock, if it does, and the tick of its last use.
+pub type Entry = { value: Bytes, deadline: Option<Int>, used: Int }
+
+// The keyspace, with two indexes. `Map` keeps its keys in order, so each
+// index's first entry is its smallest, and the pair stands in for a heap
+// and an LRU list:
+// - `expiries`, deadline to the keys set to expire then. An entry may be
+//   stale (the key was overwritten or deleted); `purge` checks each.
+// - `recency`, tick of last use to key, exact: every change to a key's
+//   `used` moves it here too.
+// `limit`, if set, is the most keys the keyspace holds; a new key past it
+// evicts the least recently used.
+pub type Db = {
+  data: Map<Bytes, Entry>,
+  expiries: Map<Int, List<Bytes>>,
+  recency: Map<Int, Bytes>,
+  tick: Int,
+  limit: Option<Positive>,
+}
+
+pub fn empty_db() -> Db {
+  limited_db(None)
+}
+
+pub fn limited_db(limit: Option<Positive>) -> Db {
+  Db(data: Map.from([]), expiries: Map.from([]), recency: Map.from([]), tick: 0, limit: limit)
+}
+
+// Takes `key` out of the keyspace and its recency index.
+fn forget(db: mut Db, key: Bytes) -> Bool {
+  match db.data.remove(key) {
+    Some(entry) => {
+      let _ = db.recency.remove(entry.used)
+      true
+    },
+    None => false,
+  }
+}
+
+// Marks `key` as used now.
+fn touch(db: mut Db, key: Bytes) {
+  guard let Some(entry) = db.data.get(key) else {
+    return
+  }
+  let _ = db.recency.remove(entry.used)
+  let tick = db.tick + 1
+  db.tick = tick
+  db.data.insert(key, Entry(value: entry.value, deadline: entry.deadline, used: tick))
+  db.recency.insert(tick, key)
+}
+
+// Evicts least recently used keys until one more fits under the limit.
+fn make_room(db: mut Db) {
+  guard let Some(limit) = db.limit else {
+    return
+  }
+  while db.data.len() >= limit {
+    guard let Some((_, oldest)) = db.recency.seq().first() else {
+      return
+    }
+    let _ = forget(mut db, oldest)
+  }
+}
+
+fn millis(expiry: Expiry) -> Int {
+  match expiry {
+    Seconds(n) => n * 1000,
+    Millis(n) => n.to_int(),
+  }
+}
+
+// The entry for `key`, unless it is missing or has expired by `now`.
+fn live(db: Db, key: Bytes; now: Int) -> Option<Entry> {
+  guard let Some(entry) = db.data.get(key) else {
+    return None
+  }
+  return match entry.deadline {
+    Some(at) => if at <= now { None } else { Some(entry) },
+    None => Some(entry),
+  }
+}
+
+fn store_entry(db: mut Db, key: Bytes; value: Bytes, deadline: Option<Int>) {
+  let _ = forget(mut db, key)
+  make_room(mut db)
+  db.data.insert(key, Entry(value: value, deadline: deadline, used: 0))
+  touch(mut db, key)
+  match deadline {
+    Some(at) => {
+      var due = db.expiries.get(at).or([])
+      due.push(key)
+      db.expiries.insert(at, due)
+    },
+    None => {},
+  }
+}
+
+// Runs one command against the keyspace at time `now` and gives the reply.
+// Pure: the keyspace is the only thing it changes.
+pub fn apply(db: mut Db, command: Command; now: Int) -> Frame {
+  match command {
+    Ping(None) => Simple("PONG"),
+    Ping(Some(message)) => Bulk(message),
+    Get(key) => {
+      match live(db, key, now: now) {
+        Some(entry) => {
+          touch(mut db, key)
+          Bulk(entry.value)
+        },
+        None => NullBulk,
+      }
+    },
+    Put(key, value, expiry) => {
+      store_entry(mut db, key, value: value, deadline: expiry.map(fn(e) { now + millis(e) }))
+      Simple("OK")
+    },
+    Del(keys) => {
+      var removed = 0
+      for key in keys {
+        let present = live(db, key, now: now).is_some()
+        if forget(mut db, key) && present {
+          removed = removed + 1
+        }
+      }
+      Integer(removed)
+    },
+    Exists(keys) => {
+      var found = 0
+      for key in keys {
+        if live(db, key, now: now).is_some() {
+          found = found + 1
+        }
+      }
+      Integer(found)
+    },
+    Ttl(key) => Integer(remaining(db, key, now: now, unit: 1000)),
+    Pttl(key) => Integer(remaining(db, key, now: now, unit: 1)),
+    // The session answers these through the hub; they never reach the
+    // keyspace.
+    Publish(channel: _, message: _) => Fault("ERR internal: PUBLISH reached the keyspace"),
+    Subscribe(_) => Fault("ERR internal: SUBSCRIBE reached the keyspace"),
+    Unsubscribe(_) => Fault("ERR internal: UNSUBSCRIBE reached the keyspace"),
+  }
+}
+
+// TTL's answer: -2 for no key, -1 for no expiry, else the time left in
+// `unit` milliseconds, rounded to nearest as Redis does.
+fn remaining(db: Db, key: Bytes; now: Int, unit: Positive) -> Int {
+  match live(db, key, now: now) {
+    None => -2,
+    Some(entry) => {
+      match entry.deadline {
+        None => -1,
+        Some(at) => (at - now + unit / 2) / unit,
+      }
+    },
+  }
+}
+
+// Removes every key whose deadline is `now` or earlier, and gives how
+// many it removed.
+pub fn purge(db: mut Db; now: Int) -> Natural {
+  var removed: Natural = 0
+  for {
+    guard let Some((at, keys)) = db.expiries.seq().first() else {
+      return removed
+    }
+    if at > now {
+      return removed
+    }
+    let _ = db.expiries.remove(at)
+    for key in keys {
+      match db.data.get(key) {
+        Some(entry) => {
+          if entry.deadline == Some(at) {
+            let _ = forget(mut db, key)
+            removed = removed + 1
+          }
+        },
+        None => {},
+      }
+    }
+  }
+}
+
+// How long until the earliest deadline, if any key is set to expire.
+pub fn next_deadline(db: Db) -> Option<Int> {
+  db.expiries.seq()
+    .first()
+    .map(fn((at, _)) { at })
+}

@@ -1,0 +1,94 @@
+module miniredis
+
+import std.bytes
+
+fn wire(text: String) -> Bytes {
+  text.to_bytes()
+}
+
+fn test_parses_each_kind(t: Test) {
+  t.equal(parse(wire("+OK\r\n")), want: Ok(Some((Simple("OK"), 5))))
+  t.equal(parse(wire("-ERR no\r\n")), want: Ok(Some((Fault("ERR no"), 9))))
+  t.equal(parse(wire(":-42\r\n")), want: Ok(Some((Integer(-42), 6))))
+  t.equal(parse(wire("$3\r\nfoo\r\n")), want: Ok(Some((Bulk(wire("foo")), 9))))
+  t.equal(parse(wire("$0\r\n\r\n")), want: Ok(Some((Bulk(wire("")), 6))))
+  t.equal(parse(wire("$-1\r\n")), want: Ok(Some((NullBulk, 5))))
+  t.equal(parse(wire("*-1\r\n")), want: Ok(Some((NullArray, 5))))
+  t.equal(
+    parse(wire("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")),
+    want: Ok(Some((Array([Bulk(wire("GET")), Bulk(wire("k"))]), 20))),
+  )
+}
+
+fn test_a_short_buffer_asks_for_more(t: Test) {
+  let full = "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
+  for cut in 0..<full.len() {
+    t.equal(parse(wire(full.slice(from: 0, to: cut))), want: Ok(None))
+  }
+}
+
+fn test_bulk_may_hold_crlf(t: Test) {
+  t.equal(parse(wire("$4\r\na\r\nb\r\n")), want: Ok(Some((Bulk(wire("a\r\nb")), 10))))
+}
+
+fn test_rejects_bad_input(t: Test) {
+  t.equal(parse(wire("?x\r\n")), want: Err(UnknownType(63)))
+  t.equal(parse(wire(":x\r\n")), want: Err(BadInteger("x")))
+  t.equal(parse(wire("$-2\r\n")), want: Err(BadLength("-2")))
+  t.equal(parse(wire("$1\r\nab\r\n")), want: Err(MissingCrlf))
+}
+
+fn test_encodes_each_kind(t: Test) {
+  t.equal(encode(Simple("OK")), want: wire("+OK\r\n"))
+  t.equal(encode(Integer(7)), want: wire(":7\r\n"))
+  t.equal(encode(NullBulk), want: wire("$-1\r\n"))
+  t.equal(encode(Array([Bulk(wire("a")), NullArray])), want: wire("*2\r\n$1\r\na\r\n*-1\r\n"))
+}
+
+// Encoding then parsing gives the frame back, and consumes every byte.
+fn test_round_trip(t: Test) {
+  t.forall<Frame>(fn(each, frame) {
+    let data = encode(frame)
+    each.equal(parse(data), want: Ok(Some((frame, data.len()))))
+  })
+}
+
+// Two frames back to back parse one after the other.
+fn test_pipelined_frames(t: Test) {
+  t.forall<(Frame, Frame)>(fn(each, (a, b)) {
+    let first = encode(a)
+    let both = bytes.concat([first, encode(b)])
+    each.equal(parse(both), want: Ok(Some((a, first.len()))))
+    each.equal(parse_at(both, first.len()), want: Ok(Some((b, both.len()))))
+  })
+}
+
+fn test_command_round_trip(t: Test) {
+  t.forall<Command>(fn(each, command) {
+    each.equal(command_of(frame_of(command)), want: Ok(command))
+  })
+}
+
+fn test_command_names_ignore_case(t: Test) {
+  let frame = Array([Bulk(wire("gEt")), Bulk(wire("k"))])
+  t.equal(command_of(frame), want: Ok(Get(wire("k"))))
+}
+
+fn test_command_errors(t: Test) {
+  t.equal(command_of(Simple("PING")), want: Err(NotAnArray))
+  t.equal(command_of(Array([])), want: Err(Empty))
+  t.equal(command_of(Array([Bulk(wire("NOPE"))])), want: Err(Unknown("nope")))
+  t.equal(command_of(Array([Bulk(wire("GET"))])), want: Err(WrongArity("get")))
+  t.equal(command_of(Array([Bulk(wire("GET")), Integer(1)])), want: Err(NotBulk))
+}
+
+fn test_inline_requests(t: Test) {
+  t.equal(request_at(wire("PING\r\n"), 0), want: Ok(Some((Array([Bulk(wire("PING"))]), 6))))
+  t.equal(
+    request_at(wire("\r\n set  a b\n"), 0),
+    want: Ok(Some((Array([Bulk(wire("set")), Bulk(wire("a")), Bulk(wire("b"))]), 12))),
+  )
+  t.equal(request_at(wire("PING"), 0), want: Ok(None))
+  t.equal(request_at(wire("\r\n"), 0), want: Ok(None))
+  t.equal(request_at(wire("*1\r\n$4\r\nPING\r\n"), 0), want: parse(wire("*1\r\n$4\r\nPING\r\n")))
+}

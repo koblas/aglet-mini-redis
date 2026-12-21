@@ -1,0 +1,186 @@
+module miniredis
+
+import std.bytes
+import std.net
+import std.stream
+import std.task
+import std.time
+
+let host: String = "redis.test"
+
+let port: net.Port = 6379
+
+// The wire form of a client command.
+fn ask(words: List<String>) -> Bytes {
+  encode(Array(words.map(fn(w) { Bulk(w.to_bytes()) })))
+}
+
+// Reads frames from the reader until `count` have arrived or it ends.
+fn replies(reader: stream.Reader<net.Incoming>, count: Natural)
+  -> Result<List<Frame>, stream.Error | ProtocolError | Cancelled>
+{
+  var got: List<Frame> = []
+  var pending = Bytes.empty()
+  var at: Natural = 0
+  while got.len() < count {
+    match parse_at(pending, at)? {
+      Some((frame, next)) => {
+        got.push(frame)
+        at = next
+      },
+      None => {
+        match reader.read(max: 4096)? {
+          Some(chunk) => {
+            pending = bytes.concat([pending, chunk])
+          },
+          None => return Ok(got),
+        }
+      },
+    }
+  }
+  return Ok(got)
+}
+
+// Writes each chunk and flushes it, so the server reads it apart from the
+// next.
+fn send(writer: stream.Writer<net.Outgoing>, chunks: List<Bytes>)
+  -> Result<(), net.Error | stream.Error | ProtocolError | Cancelled>
+{
+  for chunk in chunks {
+    writer.write(chunk)?
+    writer.flush()?
+  }
+  return Ok(())
+}
+
+// One client: sends each chunk of bytes as its own write, ends its side,
+// then reads up to `count` replies.
+fn client(io: Io, chunks: List<Bytes>, count: Natural)
+  -> Result<List<Frame>, net.Error | stream.Error | ProtocolError | Cancelled>
+{
+  let (reader, writer) = io.net.connect(host: host, port: port)?.split()
+  let sent = send(writer, chunks)
+  let finished = writer.finish()
+  // The server may close its side first, after a protocol error: the
+  // finish then meets a reset, and the replies are still there to read.
+  let got = match (sent, finished) {
+    (Ok(()), Ok(())) => replies(reader, count),
+    (Ok(()), Err(stream.Net(net.Reset))) => replies(reader, count),
+    (Err(e), _) => Err(e),
+    (_, Err(e)) => Err(e),
+  }
+  reader.close()
+  return got
+}
+
+// Runs the server in one task and `body` beside it, then stops the server.
+fn with_server<T>(io: Io, body: fn(Io) -> T) -> Result<T, net.Error | Cancelled> {
+  let listener = io.net.listen(host: host, port: port)?
+  return io.group(fn(g) -> Result<T, net.Error | Cancelled> {
+    let server = g.spawn(fn(sio) { serve(sio, take listener) })
+    let result = body(g.io)
+    server.cancel()
+    return Ok(result)
+  })
+}
+
+fn test_ping_over_a_connection(t: Test) -> Result<(), net.Error | Cancelled> {
+  let got = with_server(t.io, fn(io) { client(io, [ask(["PING"])], 1) })?
+  t.equal(got, want: Ok([Simple("PONG")]))
+  return Ok(())
+}
+
+// Inline commands, as redis-benchmark's PING_INLINE sends, mixed with RESP.
+fn test_inline_commands(t: Test) -> Result<(), net.Error | Cancelled> {
+  let wire = bytes.concat(
+    ["PING\r\n\r\nSET k  v\r\n".to_bytes(), ask(["GET", "k"]), "ping hi\n".to_bytes()],
+  )
+  let got = with_server(t.io, fn(io) { client(io, [wire], 4) })?
+  t.equal(
+    got,
+    want: Ok([Simple("PONG"), Simple("OK"), Bulk("v".to_bytes()), Bulk("hi".to_bytes())]),
+  )
+  return Ok(())
+}
+
+fn test_set_get_del_exists(t: Test) -> Result<(), net.Error | Cancelled> {
+  let wire = bytes.concat(
+    [
+      ask(["SET", "name", "ada"]),
+      ask(["GET", "name"]),
+      ask(["EXISTS", "name", "other"]),
+      ask(["DEL", "name"]),
+      ask(["GET", "name"]),
+    ],
+  )
+  let got = with_server(t.io, fn(io) { client(io, [wire], 5) })?
+  t.equal(got, want: Ok([Simple("OK"), Bulk("ada".to_bytes()), Integer(1), Integer(1), NullBulk]))
+  return Ok(())
+}
+
+// A command split across writes, at every byte, still gets one reply.
+fn test_a_command_split_across_writes(t: Test) -> Result<(), net.Error | Cancelled> {
+  let wire = ask(["SET", "k", "v"])
+  for cut in 1..<wire.len() {
+    let parts = [wire.slice(from: 0, to: cut), wire.slice(from: cut, to: wire.len())]
+    let got = with_server(t.io, fn(io) { client(io, parts, 1) })?
+    t.equal(got, want: Ok([Simple("OK")]))
+  }
+  return Ok(())
+}
+
+fn test_errors_are_replies(t: Test) -> Result<(), net.Error | Cancelled> {
+  let wire = bytes.concat([ask(["NOPE"]), ask(["GET"]), ask(["PING"])])
+  let got = with_server(t.io, fn(io) { client(io, [wire], 3) })?
+  t.equal(
+    got,
+    want: Ok(
+      [
+        Fault("ERR unknown command 'nope'"),
+        Fault("ERR wrong number of arguments for 'get' command"),
+        Simple("PONG"),
+      ],
+    ),
+  )
+  return Ok(())
+}
+
+// Bytes that are not RESP get one error, then the server ends the connection.
+fn test_a_protocol_error_ends_the_connection(t: Test) -> Result<(), net.Error | Cancelled> {
+  let got = with_server(t.io, fn(io) { client(io, ["*x\r\n".to_bytes()], 2) })?
+  t.equal(got, want: Ok([Fault("ERR Protocol error: invalid length 'x'")]))
+  return Ok(())
+}
+
+// Two clients share one keyspace: what one sets, the other reads.
+fn test_clients_share_the_keyspace(t: Test) -> Result<(), net.Error | Cancelled> {
+  let got = with_server(t.io, fn(io) {
+    let first = client(io, [ask(["SET", "shared", "1"])], 1)
+    let second = client(io, [ask(["GET", "shared"])], 1)
+    return (first, second)
+  })?
+  t.equal(got, want: (Ok([Simple("OK")]), Ok([Bulk("1".to_bytes())])))
+  return Ok(())
+}
+
+// Many clients at once, each with its own key; every one reads its own
+// value back whatever the schedule.
+fn test_many_clients_at_once(t: Test) -> Result<(), net.Error | Cancelled> {
+  let names = ["a", "b", "c", "d", "e", "f", "g", "h"]
+  let got = with_server(t.io, fn(io) {
+    task.each(
+      io,
+      names,
+      fn(cio, name) {
+        let wire = bytes.concat([ask(["SET", name, name]), ask(["GET", name])])
+        return client(cio, [wire], 2)
+      },
+      limit: 8,
+    )
+  })?
+  for (i, name) in names.enumerate() {
+    t.equal(got.get(i), want: Some(Ok([Simple("OK"), Bulk(name.to_bytes())])))
+  }
+  t.equal(t.io.elapsed(), want: time.ns(0))
+  return Ok(())
+}

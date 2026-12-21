@@ -1,0 +1,67 @@
+module miniredis
+
+import std.net
+
+// The server's settings, from its arguments.
+type Settings = { port: net.Port, max_keys: Option<Positive> }
+
+// Arguments `main` cannot use.
+pub type Usage =
+  | Usage(reason: String)
+
+impl Show for Usage {
+  fn show(self) -> String {
+    match self {
+      Usage(reason) => f"usage: miniredis [--port N] [--maxkeys N]: {reason}",
+    }
+  }
+}
+
+fn port_of(text: String) -> Result<net.Port, Usage> {
+  guard let Some(n) = Int.parse(text) else {
+    return Err(Usage(f"bad port '{text}'"))
+  }
+  // `net.Port.of(n)` checks clean but stops under `agl run`: the
+  // interpreter leaves `of` on a std refinement untyped. A guard proves
+  // the bound instead.
+  if n < 0 || n > 65535 {
+    return Err(Usage(f"bad port '{text}'"))
+  }
+  let port: net.Port = n
+  return Ok(port)
+}
+
+fn limit_of(text: String) -> Result<Positive, Usage> {
+  guard let Some(n) = Int.parse(text) else {
+    return Err(Usage(f"bad key limit '{text}'"))
+  }
+  return Positive.of(n).ok_or(Usage(f"bad key limit '{text}'"))
+}
+
+// `--port N` and `--maxkeys N`, in any order.
+fn settings_of(args: List<String>) -> Result<Settings, Usage> {
+  var settings = Settings(port: 6379, max_keys: None)
+  var i: Natural = 0
+  while i < args.len() {
+    let flag = args.get(i).or("")
+    let value = args.get(i + 1).or("")
+    match flag {
+      "--port" => {
+        settings.port = port_of(value)?
+      },
+      "--maxkeys" => {
+        settings.max_keys = Some(limit_of(value)?)
+      },
+      _ => return Err(Usage(f"unknown argument '{flag}'")),
+    }
+    i = i + 2
+  }
+  return Ok(settings)
+}
+
+pub fn main(io: Io, args: List<String>) -> Result<(), Usage | net.Error | Cancelled> {
+  let settings = settings_of(args)?
+  let listener = io.net.listen(host: "127.0.0.1", port: settings.port)?
+  io.log.info(f"listening on 127.0.0.1:{settings.port}")
+  return serve_limited(io, take listener, max_keys: settings.max_keys)
+}

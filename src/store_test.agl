@@ -1,0 +1,74 @@
+module miniredis
+
+fn b(text: String) -> Bytes {
+  text.to_bytes()
+}
+
+fn keys(names: List<String>) -> Keys {
+  match Keys.of(names.map(fn(n) { n.to_bytes() })) {
+    Some(found) => found,
+    None => todo,
+  }
+}
+
+fn run(commands: List<Command>) -> List<Frame> {
+  var data = empty_db()
+  var out: List<Frame> = []
+  for command in commands {
+    out.push(apply(mut data, command, now: 0))
+  }
+  return out
+}
+
+fn test_ping(t: Test) {
+  t.equal(run([Ping(None), Ping(Some(b("hi")))]), want: [Simple("PONG"), Bulk(b("hi"))])
+}
+
+fn test_set_then_get(t: Test) {
+  let got = run([Get(b("k")), Put(key: b("k"), value: b("v"), expiry: None), Get(b("k"))])
+  t.equal(got, want: [NullBulk, Simple("OK"), Bulk(b("v"))])
+}
+
+fn test_set_overwrites(t: Test) {
+  let got = run(
+    [
+      Put(key: b("k"), value: b("1"), expiry: None),
+      Put(key: b("k"), value: b("2"), expiry: None),
+      Get(b("k")),
+    ],
+  )
+  t.equal(got.last(), want: Some(Bulk(b("2"))))
+}
+
+fn test_del_counts_what_it_removed(t: Test) {
+  let got = run(
+    [
+      Put(key: b("a"), value: b("1"), expiry: None),
+      Put(key: b("b"), value: b("2"), expiry: None),
+      Del(keys(["a", "b", "c", "a"])),
+      Exists(keys(["a", "b"])),
+    ],
+  )
+  t.equal(got.slice(from: 2, to: 4), want: [Integer(2), Integer(0)])
+}
+
+// EXISTS counts a key once for each time it is named, as Redis does.
+fn test_exists_counts_repeats(t: Test) {
+  let got = run([Put(key: b("a"), value: b("1"), expiry: None), Exists(keys(["a", "a", "z"]))])
+  t.equal(got.last(), want: Some(Integer(2)))
+}
+
+// What GET returns is the last value SET for that key.
+fn test_get_sees_last_set(t: Test) {
+  t.forall<List<(String, String)>>(fn(each, pairs) {
+    var data = empty_db()
+    var model: Map<String, String> = Map.from([])
+    for (k, v) in pairs {
+      let _ = apply(mut data, Put(key: b(k), value: b(v), expiry: None), now: 0)
+      model.insert(k, v)
+    }
+    for (k, v) in model {
+      each.equal(apply(mut data, Get(b(k)), now: 0), want: Bulk(b(v)))
+    }
+  })
+}

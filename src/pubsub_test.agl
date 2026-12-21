@@ -1,0 +1,225 @@
+module miniredis
+
+import std.bytes
+import std.net
+import std.stream
+import std.task
+
+fn bulk(text: String) -> Frame {
+  Bulk(text.to_bytes())
+}
+
+fn confirmation(kind: String; channel: String, count: Int) -> Frame {
+  Array([bulk(kind), bulk(channel), Integer(count)])
+}
+
+fn message(channel: String; text: String) -> Frame {
+  Array([bulk("message"), bulk(channel), bulk(text)])
+}
+
+// What a subscriber does: sends `first`, reads `before` replies, says it
+// is ready, sends `then`, reads `after` more replies, and only then ends
+// its side. Ending early would end the session and its subscriptions.
+type Script = { first: Bytes, before: Natural, then: Bytes, after: Natural }
+
+fn subscriber(io: Io, script: Script, ready: Sender<()>)
+  -> Result<List<Frame>, net.Error | stream.Error | ProtocolError | task.Closed | Cancelled>
+{
+  let (reader, writer) = io.net.connect(host: host, port: port)?.split()
+  let got = talk(io, reader, writer, script, ready)
+  reader.close()
+  writer.finish()?
+  return got
+}
+
+fn talk(
+  io: Io,
+  reader: stream.Reader<net.Incoming>,
+  writer: stream.Writer<net.Outgoing>,
+  script: Script,
+  ready: Sender<()>,
+)
+  -> Result<List<Frame>, net.Error | stream.Error | ProtocolError | task.Closed | Cancelled>
+{
+  writer.write(script.first)?
+  writer.flush()?
+  var got = replies(reader, script.before)?
+  ready.send(io, ())?
+  if script.then.len() > 0 {
+    writer.write(script.then)?
+    writer.flush()?
+  }
+  got.append(replies(reader, script.after)?)
+  return Ok(got)
+}
+
+// Waits for `count` subscribers to be ready, then runs `body`.
+fn when_ready<T>(io: Io, ready: Receiver<()>, count: Natural, body: fn(Io) -> T)
+  -> Result<T, Cancelled>
+{
+  for _ in 0..<count {
+    let _ = ready.recv(io)?
+  }
+  return Ok(body(io))
+}
+
+fn test_publish_reaches_each_subscriber(t: Test) -> Result<(), net.Error | Cancelled> {
+  let (ready, readied) = task.channel<()>(t.io, capacity: 2)
+  let got = with_server(t.io, fn(io) {
+    io.group(fn(g) {
+      let a = g.spawn(fn(sio) {
+        subscriber(
+          sio,
+          Script(
+            first: ask(["SUBSCRIBE", "news", "sport"]),
+            before: 2,
+            then: Bytes.empty(),
+            after: 2,
+          ),
+          ready,
+        )
+      })
+      let b = g.spawn(fn(sio) {
+        subscriber(
+          sio,
+          Script(first: ask(["SUBSCRIBE", "news"]), before: 1, then: Bytes.empty(), after: 1),
+          ready,
+        )
+      })
+      let published = when_ready(g.io, readied, 2, fn(pio) {
+        let first = client(pio, [ask(["PUBLISH", "news", "hello"])], 1)
+        let second = client(pio, [ask(["PUBLISH", "sport", "goal"])], 1)
+        let third = client(pio, [ask(["PUBLISH", "weather", "rain"])], 1)
+        return [first, second, third]
+      })
+      return (a.join(), b.join(), published)
+    })
+  })?
+  let (a, b, published) = got
+  t.equal(
+    a,
+    want: Ok(
+      [
+        confirmation("subscribe", channel: "news", count: 1),
+        confirmation("subscribe", channel: "sport", count: 2),
+        message("news", text: "hello"),
+        message("sport", text: "goal"),
+      ],
+    ),
+  )
+  t.equal(
+    b,
+    want: Ok(
+      [confirmation("subscribe", channel: "news", count: 1), message("news", text: "hello")],
+    ),
+  )
+  t.equal(published, want: Ok([Ok([Integer(2)]), Ok([Integer(1)]), Ok([Integer(0)])]))
+  return Ok(())
+}
+
+// After UNSUBSCRIBE a channel's messages stop; the connection is back in
+// normal mode and may GET again.
+fn test_unsubscribe_stops_messages(t: Test) -> Result<(), net.Error | Cancelled> {
+  let (ready, readied) = task.channel<()>(t.io, capacity: 1)
+  let got = with_server(t.io, fn(io) {
+    io.group(fn(g) {
+      let sub = g.spawn(fn(sio) {
+        let then = bytes.concat([ask(["UNSUBSCRIBE"]), ask(["GET", "k"]), ask(["PING", "end"])])
+        return subscriber(
+          sio,
+          Script(first: ask(["SUBSCRIBE", "a", "b"]), before: 2, then: then, after: 4),
+          ready,
+        )
+      })
+      let published = when_ready(g.io, readied, 1, fn(pio) {
+        // The subscriber's UNSUBSCRIBE races this PUBLISH; both outcomes are
+        // legal, so only the count is checked below.
+        client(pio, [ask(["PUBLISH", "a", "x"])], 1)
+      })
+      return (sub.join(), published)
+    })
+  })?
+  let (frames, published) = got
+  let expected_tail = [
+    confirmation("unsubscribe", channel: "a", count: 1),
+    confirmation("unsubscribe", channel: "b", count: 0),
+    NullBulk,
+  ]
+  let count: Option<Frame> = match published {
+    Ok(Ok(answers)) => answers.first(),
+    _ => None,
+  }
+  let seen = match frames {
+    Ok(fs) => fs,
+    Err(_) => [],
+  }
+  match count {
+    Some(Integer(1)) => {
+      var delivered = [message("a", text: "x")]
+      delivered.append(expected_tail)
+      t.equal(seen.slice(from: 2, to: 6), want: delivered)
+    },
+    Some(Integer(0)) => {
+      var quiet = expected_tail
+      quiet.push(bulk("end"))
+      t.equal(seen.slice(from: 2, to: 6), want: quiet)
+    },
+    _ => t.check(that: false, reason: "PUBLISH did not answer"),
+  }
+  return Ok(())
+}
+
+fn test_subscribed_mode_limits_commands(t: Test) -> Result<(), net.Error | Cancelled> {
+  let wire = bytes.concat(
+    [ask(["SUBSCRIBE", "c"]), ask(["GET", "k"]), ask(["PING"]), ask(["PING", "hi"])],
+  )
+  let got = with_server(t.io, fn(io) { client(io, [wire], 4) })?
+  t.equal(
+    got,
+    want: Ok(
+      [
+        confirmation("subscribe", channel: "c", count: 1),
+        Fault(
+          "ERR Can't execute 'get': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+        ),
+        Array([bulk("pong"), bulk("")]),
+        Array([bulk("pong"), bulk("hi")]),
+      ],
+    ),
+  )
+  return Ok(())
+}
+
+fn test_unsubscribe_with_nothing_subscribed(t: Test) -> Result<(), net.Error | Cancelled> {
+  let got = with_server(t.io, fn(io) { client(io, [ask(["UNSUBSCRIBE"])], 1) })?
+  t.equal(got, want: Ok([Array([bulk("unsubscribe"), NullBulk, Integer(0)])]))
+  return Ok(())
+}
+
+// The hub in order: a subscriber that leaves is not counted by a later
+// PUBLISH; one that parts gets `Parted` after the messages counted for it.
+fn test_hub_drops_subscribers_that_leave(t: Test) -> Result<(), task.Closed | Cancelled> {
+  let (requests, incoming) = task.channel<HubRequest>(t.io, capacity: 8)
+  let (a_in, a_out) = task.channel<Delivery>(t.io, capacity: 8)
+  let (b_in, b_out) = task.channel<Delivery>(t.io, capacity: 8)
+  let c = "c".to_bytes()
+  let counts = t.io
+    .group(fn(g) -> Result<List<Frame>, task.Closed | Cancelled> {
+      let running = g.spawn(fn(hio) { hub(hio, incoming) })
+      requests.send(g.io, Join(id: 1, channel: c, inbox: a_in))?
+      requests.send(g.io, Join(id: 2, channel: c, inbox: b_in))?
+      let first = publish_to(g.io, requests, c, message: "1".to_bytes())?
+      requests.send(g.io, Leave(2))?
+      requests.send(g.io, Part(id: 1, channel: c))?
+      let second = publish_to(g.io, requests, c, message: "2".to_bytes())?
+      requests.close(g.io)
+      running.join()?
+      return Ok([first, second])
+    })?
+  t.equal(counts, want: [Integer(2), Integer(0)])
+  let one = Push(channel: c, message: "1".to_bytes())
+  t.equal(a_out.recv(t.io)?, want: Some(Message(one)))
+  t.equal(a_out.recv(t.io)?, want: Some(Parted(c)))
+  t.equal(b_out.recv(t.io)?, want: Some(Message(one)))
+  return Ok(())
+}

@@ -1,0 +1,131 @@
+module miniredis
+
+import std.net
+import std.task
+import std.time
+
+fn ex(key: String; value: String, seconds: TtlSeconds) -> Command {
+  Put(key: key.to_bytes(), value: value.to_bytes(), expiry: Some(Seconds(seconds)))
+}
+
+fn px(key: String; value: String, ms: TtlMillis) -> Command {
+  Put(key: key.to_bytes(), value: value.to_bytes(), expiry: Some(Millis(ms)))
+}
+
+fn at(db: mut Db, command: Command; now: Int) -> Frame {
+  apply(mut db, command, now: now)
+}
+
+fn test_parses_set_options(t: Test) {
+  let set = fn(words: List<String>) {
+    command_of(Array(words.map(fn(w) { Bulk(w.to_bytes()) })))
+  }
+  t.equal(set(["SET", "k", "v", "ex", "10"]), want: Ok(ex("k", value: "v", seconds: 10)))
+  t.equal(set(["SET", "k", "v", "PX", "5"]), want: Ok(px("k", value: "v", ms: 5)))
+  t.equal(set(["SET", "k", "v", "EX", "0"]), want: Err(BadExpiry))
+  t.equal(set(["SET", "k", "v", "EX", "-1"]), want: Err(BadExpiry))
+  t.equal(set(["SET", "k", "v", "EX", "x"]), want: Err(NotInteger))
+  t.equal(set(["SET", "k", "v", "EX"]), want: Err(Syntax))
+  t.equal(set(["SET", "k", "v", "NX", "1"]), want: Err(Syntax))
+  t.equal(set(["SET", "k"]), want: Err(WrongArity("set")))
+}
+
+// A key is gone at its deadline, not a millisecond before.
+fn test_a_key_expires_at_its_deadline(t: Test) {
+  var db = empty_db()
+  let k = "k".to_bytes()
+  t.equal(at(mut db, px("k", value: "v", ms: 100), now: 1000), want: Simple("OK"))
+  t.equal(at(mut db, Get(k), now: 1099), want: Bulk("v".to_bytes()))
+  t.equal(at(mut db, Pttl(k), now: 1099), want: Integer(1))
+  t.equal(at(mut db, Get(k), now: 1100), want: NullBulk)
+  t.equal(at(mut db, Exists(keys(["k"])), now: 1100), want: Integer(0))
+  t.equal(at(mut db, Ttl(k), now: 1100), want: Integer(-2))
+}
+
+fn test_ttl_rounds_and_reports_no_expiry(t: Test) {
+  var db = empty_db()
+  let _ = at(mut db, ex("k", value: "v", seconds: 10), now: 0)
+  let _ = at(mut db, Put(key: "p".to_bytes(), value: "v".to_bytes(), expiry: None), now: 0)
+  t.equal(at(mut db, Ttl("k".to_bytes()), now: 0), want: Integer(10))
+  t.equal(at(mut db, Ttl("k".to_bytes()), now: 4400), want: Integer(6))
+  t.equal(at(mut db, Ttl("k".to_bytes()), now: 4600), want: Integer(5))
+  t.equal(at(mut db, Pttl("k".to_bytes()), now: 4600), want: Integer(5400))
+  t.equal(at(mut db, Ttl("p".to_bytes()), now: 0), want: Integer(-1))
+  t.equal(at(mut db, Ttl("none".to_bytes()), now: 0), want: Integer(-2))
+}
+
+// A plain SET clears the expiry, and a stale index entry does not remove
+// the new value.
+fn test_set_without_expiry_clears_it(t: Test) {
+  var db = empty_db()
+  let _ = at(mut db, px("k", value: "old", ms: 10), now: 0)
+  let _ = at(mut db, Put(key: "k".to_bytes(), value: "new".to_bytes(), expiry: None), now: 5)
+  t.equal(purge(mut db, now: 100), want: 0)
+  t.equal(at(mut db, Get("k".to_bytes()), now: 100), want: Bulk("new".to_bytes()))
+  t.equal(next_deadline(db), want: None)
+}
+
+fn test_purge_takes_only_what_is_due(t: Test) {
+  var db = empty_db()
+  let _ = at(mut db, px("a", value: "1", ms: 10), now: 0)
+  let _ = at(mut db, px("b", value: "2", ms: 20), now: 0)
+  let _ = at(mut db, px("c", value: "3", ms: 10), now: 0)
+  t.equal(next_deadline(db), want: Some(10))
+  t.equal(purge(mut db, now: 15), want: 2)
+  t.equal(db.data.keys(), want: ["b".to_bytes()])
+  t.equal(next_deadline(db), want: Some(20))
+}
+
+// Through the server, on the virtual clock: the expiry task removes the
+// key from memory when its time comes, with no command to trigger it.
+fn test_the_server_expires_keys_on_its_own(t: Test) -> Result<(), net.Error | Cancelled> {
+  let got = with_server(t.io, fn(io) {
+    let set = client(io, [ask(["SET", "k", "v", "PX", "250"])], 1)
+    let before = client(io, [ask(["PTTL", "k"])], 1)
+    let slept = io.clock.sleep(time.ms(300))
+    let after = client(io, [ask(["GET", "k"]), ask(["TTL", "k"])], 2)
+    return (set, before, slept, after)
+  })?
+  t.equal(got, want: (Ok([Simple("OK")]), Ok([Integer(250)]), Ok(()), Ok([NullBulk, Integer(-2)])))
+  t.equal(t.io.elapsed(), want: time.ms(300))
+  return Ok(())
+}
+
+// A later SET with an earlier deadline wakes the expiry task, which was
+// asleep until the first one.
+fn test_an_earlier_deadline_wakes_the_reaper(t: Test) -> Result<(), net.Error | Cancelled> {
+  let got = with_server(t.io, fn(io) {
+    let late = client(io, [ask(["SET", "late", "v", "EX", "3600"])], 1)
+    let soon = client(io, [ask(["SET", "soon", "v", "PX", "10"])], 1)
+    let slept = io.clock.sleep(time.ms(20))
+    let left = client(io, [ask(["EXISTS", "late", "soon"])], 1)
+    return (late, soon, slept, left)
+  })?
+  t.equal(got, want: (Ok([Simple("OK")]), Ok([Simple("OK")]), Ok(()), Ok([Integer(1)])))
+  return Ok(())
+}
+
+// The expiry task itself, watched through the keyspace: a later SET with
+// an earlier deadline wakes it, and it removes the key from memory, not
+// only from view.
+fn test_the_reaper_removes_keys_from_memory(t: Test) -> Result<(), task.Poisoned | Cancelled> {
+  let db = task.locked(t.io, empty_db())
+  let (wake, woken) = task.channel<()>(t.io, capacity: 64)
+  let held = t.io
+    .group(fn(g) -> Result<List<Bytes>, task.Poisoned | Cancelled> {
+      let reaper = g.spawn(fn(rio) { expire(rio, db, woken) })
+      let late = px("late", value: "v", ms: 3600000)
+      let soon = px("soon", value: "v", ms: 10)
+      let _ = db.with(g.io, fn(mut d) { apply(mut d, late, now: 0) })?
+      nudge(g.io, wake)?
+      g.io.clock.sleep(time.ms(1))?
+      let _ = db.with(g.io, fn(mut d) { apply(mut d, soon, now: 1) })?
+      nudge(g.io, wake)?
+      g.io.clock.sleep(time.ms(20))?
+      let keys = db.read(g.io)?.data.keys()
+      reaper.cancel()
+      return Ok(keys)
+    })?
+  t.equal(held, want: ["late".to_bytes()])
+  return Ok(())
+}

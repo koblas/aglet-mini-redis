@@ -1,0 +1,261 @@
+# mini-redis in AGL: stages 1–6 report
+
+The program is a Redis subset in AGL. It covers PING, GET, SET with EX/PX, DEL, EXISTS, TTL,
+PTTL, PUBLISH, SUBSCRIBE and UNSUBSCRIBE, with a key limit and LRU eviction. All six stages
+are done. `agl test` runs 44 tests, and `agl test --explore 300` passes them under 300
+schedules. Under `agl run` the server listens on a real socket and serves redis-cli and
+redis-benchmark. `scripts/behaviour.sh` gives the same 71 lines of output against it as
+against `redis-server`. The Go twin and the comparison with tokio-rs/mini-redis are not
+written yet.
+
+Toolchain: `aglet` at `b01a1f6c`, release build of `agl`. Stages 1–3, 5 and 6 were first built
+on `0c571a9e`, which had no real `Net`. Real TCP landed upstream in #878 and `Listener.port`
+in #886, so stage 4 needed no interpreter work. Every gate row and defect below was checked
+again at `b01a1f6c`.
+
+## Gate check
+
+| Gate item | Finding |
+| --- | --- |
+| G1 conformance | Met (given) |
+| `stream.Reader` `read_exact`, `read_until`, `read_line` | Built. A probe over a simulated connection read a RESP frame with all three. `read_until` keeps the delimiter, and `read_line` strips CR LF. At `0c571a9e`, `stream.agli` still said "Nothing here runs yet (#175)"; that stale comment is gone at `b01a1f6c` |
+| `Bytes` as a `Map` key | Works: `Map<Bytes, Int>` checks and runs |
+| Listener and connect in one simulated world | Works. `t.io.net.listen` and `connect` on a made-up host such as `redis.test` carry raw bytes between tasks (see `conformance/test/0034-sim-net`). The DOC-SPEC worry ("a scripted host answers HTTP only") is about `testing.host`, not about listeners |
+| D-81: `Poisoned` gone, `Trap.raise` added | Half done. `Trap.raise` checks, but `task.Poisoned` is still in `Locked.with` and `read` |
+| `Clock.after` and `select` | Built |
+| D-86 `std.collections` (`Heap`, `Lru`) | Absent. Worked around: see stages 3 and 6 |
+| `Ord` on tuples | Absent (`type-bound-not-satisfied`) |
+| Real `Net` under `agl run` | Not built at `0c571a9e` (`Net.listen` exited 2, decision AR-6). Built at `b01a1f6c` (#878) |
+| Stopping on a signal | Absent from the std listing |
+| `collections.Lru` | Absent |
+| Compiled backend | Absent at `0c571a9e`. At `b01a1f6c`, `agl build` stops on this package: first at a string pattern in `match`, then (in a scratch copy with each worked around) at `Int.parse`, then at `bytes.concat`, which the encoder needs. Not pursued further |
+
+## Layout
+
+| File | What it holds | Pure? |
+| --- | --- | --- |
+| `src/resp.agl` | `Frame`, `parse_at`, `request_at` (RESP or inline), `encode` | All pure |
+| `src/command.agl` | `Command` (one closed sum), `command_of`, `frame_of` | All pure |
+| `src/store.agl` | `Db`, `apply`, `purge`, LRU bookkeeping | All pure (`apply` takes `db: mut Db`) |
+| `src/pubsub.agl` | The hub task and SUBSCRIBE/UNSUBSCRIBE/PUBLISH | 6 of 8 take `Io` |
+| `src/server.agl` | `serve`, one session per connection, the expiry task | 9 of 12 take `Io` |
+| `src/main.agl` | Arguments, then `serve_limited` on 127.0.0.1 | `main` only |
+
+Of 62 functions, 46 are pure by their signature. The other 16 take `Io`, and `io.net` is a
+field of `Io`, so by signature all 16 can touch the network. Reading their bodies, only five
+do (`serve`, `serve_limited`, `session`, `converse` and `main`). The rest need `Io` only
+because `send`, `recv`, `Locked.with`, `Locked.read` and `clock.after` all take the whole `Io`.
+So a function that only uses channels and a lock cannot say in its signature that it opens no
+sockets. Proposal below.
+
+## Stage 1: protocol
+
+**Worked.** The RESP parser is incremental: `parse_at(buf, from)` gives `Ok(None)` when the
+buffer ends mid-frame. Every short prefix of a frame is tested. `t.forall<Frame>` generates the
+recursive sum with no help, and so do `t.forall<(Frame, Frame)>` and `t.forall<Command>`. The
+round-trip properties found a real hole on their first run: `Del([])` could be built but not
+parsed back. The fix is a refinement, `type Keys = List<Bytes> len 1..`, so an empty key list
+can no longer be built.
+
+**Missing.**
+- No way to build `Bytes` from bytes: `Bytes` has no `push`, and there is no `Bytes.from(List<Byte>)`. The encoder builds text and calls `to_bytes`, and joins parts with `bytes.concat`. That is fine for RESP. A binary protocol would need hex strings.
+
+## Stage 2: store and connections
+
+**Worked.** `net.serve` gives each connection a task. The keyspace is a `task.Locked<Db>`.
+`apply` is pure, so most store tests run with no `Io`. Server tests run a server and clients
+in one simulated world: pipelined commands, a command split at every byte, error replies, a
+protocol error, two clients sharing keys, and 8 clients at once through `task.each`. No test
+sleeps or mocks a clock.
+
+**Rules fought.**
+- No type aliases. `task.Locked<Map<Bytes, Bytes>>` had to be spelled out at every use until a record (`Shared`) took its place.
+- The order of `close` and `finish` decides what the peer sees. The server closed its reader, then finished its writer. If the client finished its own side after the server closed the reader, the client got `Reset`, as real TCP would. `--explore` showed this. Now the server finishes its writer before it closes its reader, and the test client accepts a reset on its own finish.
+
+## Stage 3: expiry
+
+**Worked.** `SET … EX|PX`, `TTL` and `PTTL` follow Redis's rounding and its −1 and −2 replies.
+An expired key is invisible at once, and an expiry task removes it from memory. That task
+sleeps in a `select` on `clock.after(next deadline)` and on a wake channel. A SET with an
+expiry wakes it, so an earlier deadline is not missed. The tests run in virtual time: the
+server test checks that `t.io.elapsed()` is exactly 300 ms, and
+`test_the_reaper_removes_keys_from_memory` reads the keyspace itself, not through GET.
+
+**Bug found late.** The first expiry tests checked only GET, TTL and EXISTS. Those hide an
+expired key whether or not anything removed it, so the reaper went untested. The wake was a
+`select` between `send` and `clock.after(time.ns(0))`, meant as "send unless a wake is already
+queued". But `select` picks at random when several arms are ready, so a wake could be lost,
+and a short-lived key could stay in memory until a much later deadline. The new direct test
+fails on that version under `--explore 100`. The wake is now a plain `send` on a 64-slot
+channel: a full channel makes the sender wait for the expiry task, and that task never waits
+on a session.
+
+**Missing.**
+- No `Heap` and no `Ord` on tuples, so `(deadline, key)` cannot be ordered. Workaround: `Map<Int, List<Bytes>>` from deadline to keys. `Map` keeps keys in order, so its first entry is the earliest. Stale entries are checked against the keyspace when they are purged.
+- No `try_send`. The natural `select`-with-a-zero-timer idiom for it is wrong (above). A plain `send` on a bigger channel is correct, but it trades a lost wake for waiting.
+- `Map.seq().first()` is the only way to get the smallest key. Its cost was not measured.
+
+**Pitfall.** `option.or(todo)` evaluates `todo` before the call, so it always traps. I made this
+mistake twice. `agl` could flag `todo` passed as an argument.
+
+## Stage 4: real sockets
+
+**Worked.** `agl run -- --port 6390 [--maxkeys N]` listens on 127.0.0.1. redis-cli runs every
+command, SUBSCRIBE included, and `--maxkeys 2` evicts the least recently used key over real
+sockets. No socket code changed for real sockets: the code the simulated tests drive is the
+code that serves redis-cli. The changes below are protocol fixes the real clients found.
+
+`scripts/behaviour.sh PORT` runs 29 commands and one subscriber through redis-cli. Against
+`redis-server` 8 and against this server, the output is the same, all 71 lines. The script uses DEL, EXISTS and TTL, which tokio-rs/mini-redis
+lacks, so the later Rust and Go comparison needs a subset of it. It found two gaps, both
+fixed:
+- redis-benchmark's `PING_INLINE` sends the old inline form, `PING\r\n`. The parser took `P` as
+  an unknown type byte and closed the connection, which stopped the whole benchmark.
+  `request_at` now reads a line that does not start with `*` as words split on spaces, and
+  skips blank lines, as Redis does.
+- `SET k v EX x` replied "invalid expire time". Redis says "value is not an integer or out of
+  range" when the number does not parse.
+
+**Throughput** (`redis-benchmark -q`, same laptop, one run each):
+
+| Server | Clients | Pipeline | PING | SET | GET |
+| --- | --- | --- | --- | --- | --- |
+| AGL, `agl run` | 1 | 1 | 1,289 | | 1,104 |
+| AGL, `agl run` | 50 | 1 | 832 | 733 | 717 |
+| AGL, `agl run` | 50 | 16 | 9,438 | 6,963 | 7,354 |
+| `redis-server` | 50 | 1 | 36,563 | 35,087 | 33,613 |
+
+Requests per second; PING is `PING_MBULK`. The interpreter uses one full core under load, so
+the limit is evaluation cost, not waiting. One client sees a p50 of about 0.5 ms. With 50
+clients p50 grows to about 50 ms, because all sessions share one thread. The server uses
+about 19 MB resident. The compiled backend is what would make these numbers worth comparing.
+
+**Missing.**
+- No signal handling, so the server stops only when killed. Its sockets close with the process.
+- `net.Port.of(n)` checks clean but stops under `agl run`: "not built yet in the bootstrap
+  interpreter: `.of`, a member the checker leaves untyped". `Positive.of(n)` and a package
+  refinement's `of` both run. `main` now proves the port's range with an `if` and a `let`
+  instead. See defect 2.
+- redis-benchmark warns that it could not fetch `CONFIG`. CONFIG is out of scope.
+
+## Stage 5: publish and subscribe
+
+**Design.** The hub is a task that owns `Map<Bytes, Map<Int, Sender<Delivery>>>`. Sessions
+send it `Join`, `Part`, `Leave` and `Send` on a channel. A `Locked` cell could not hold the
+senders, but a hub-local `Map` of `Sender`s is allowed, and so is a record that holds a
+`Sender` and a `Locked`. Each session waits on its socket and its inbox at once: `g.chunks`
+turns the reader into a channel, then one `select` has two arms.
+
+**Selector over channels built at run time:** not needed. The design avoids it. Each session
+selects over exactly two channels, and the hub reads one. Fan-out is a loop of sends in the
+hub.
+
+**Races `--explore` found (both fixed):**
+1. A message the hub counted could reach the client *after* its UNSUBSCRIBE confirmation, because the inbox is a queue. Fix: the hub puts a `Parted(channel)` marker into the subscriber's inbox when it handles `Part`. UNSUBSCRIBE passes on every message ahead of that marker before it confirms. The order now matches Redis exactly.
+2. A test assumed a disconnected subscriber would be dropped before a later PUBLISH. In Redis that is a race too. The test now drives the hub directly, in order.
+
+**Missing.**
+- A `Receiver` cannot be closed, and dropping one does not close its channel. So the hub cannot tell that a subscriber is gone until `Leave` arrives. If that subscriber's inbox fills first, the hub blocks for good. Workaround: each delivery is a `select` with a 1 s timer, and a late delivery is skipped (Redis disconnects slow subscribers instead). Proposal: `Receiver.close`, or make send fail once every `Receiver` is gone.
+- RESP3 push types and pattern subscriptions are out of scope.
+
+## Stage 6: memory limit
+
+**Worked.** `serve_limited(…; max_keys:)` and `--maxkeys N`. A new key past the limit evicts
+the least recently used one. GET and SET count as use; EXISTS and TTL do not, as in Redis. A
+`t.forall<List<(Bool, UInt8)>>` model test checks the keyspace against a plain list kept in
+order of use.
+
+**Missing.** No `collections.Lru`. Workaround: `Map<Int, Bytes>` from use tick to key, plus a
+`used` tick on each entry. Like the expiry index, this works only because `Map` is ordered.
+
+## Diagnostics that cost a round
+
+The model here was Claude, writing from this issue with `agl guide` read first. About 30 checker
+runs led to the green build. Diagnostics fixed by `agl fix` or `agl fmt` cost no round and are
+left out.
+
+| Stage | Diagnostic | Cause |
+| --- | --- | --- |
+| 1 | `syntax-token-unexpected` | Unlabelled variant fields: `Simple(String)` |
+| 1 | `type-tag-field-forbidden` | A variant field named `tag` |
+| 1 | `call-positional-type-duplicate` | `line(kind: String, text: String)` |
+| 1 | `match-guard-pattern-invalid` | `guard let Array(items) = …` (only `Some` and `Ok`) |
+| 2 | `syntax-type-alias-forbidden` | Aliases for `Map<Bytes, Bytes>` and for an error union |
+| 2 | `resource-value-not-finished` | Writer finished on one path only |
+| 2 | `syntax-token-unexpected` | An assignment as a match arm needs braces |
+| 2 | `closure-resource-capture-forbidden` | `.and_then(fn(u) { writer.flush() })` |
+| 2 | `type-value-mismatch` | `return Err(e)` with a narrower error union than the function's. Not minimised |
+| 2 | Trap `Todo` at run time | `.or(todo)` is eager |
+| 3 | `call-positional-type-duplicate` | `expiry_of(unit: Bytes, amount: Bytes)`, test helpers `ex` and `px` |
+| 3 | `name-item-duplicate` | `put` in two files of one module. A module is one namespace across its files |
+| 3 | `call-discard-forbidden` | `let _ = client(…)` on a `Result` |
+| 3 | Trap `Todo` at run time | `.or(todo)` again |
+| 4 | Stop at run time, exit 2 | `net.Port.of(n)`: a defect; see below |
+| 4 | `call-positional-type-duplicate` | `words_of(buf, from: Natural, to: Natural)` |
+| 5 | `syntax-rest-pattern-misplaced` | `Put(..)` needs a field before `..` |
+| 5 | `syntax-token-unexpected` | A list pattern `Ok([x])`: there are none |
+| 5 | `call-positional-type-duplicate` | A test helper with two `Bytes` and two `Natural` parameters, now a record |
+| 5 | `type-annotation-missing` | Misread a `Result` nested in a `Result` |
+| 6 | `call-arguments-overlapping` | `db.recency.insert(db.tick, key)` |
+| 6 | `contract-refinement-not-proved` | A defect; see below |
+| 6 | `type-union-member-invalid` | `String` in an error union |
+| 6 | `name-item-duplicate` | A test helper `get` beside `command.agl`'s `get` |
+
+`call-positional-type-duplicate` cost the most: five rounds over four stages.
+
+## Defects for aglet (each needs its own issue)
+
+1. **Assigning to a `var` of a std refinement loses the refinement through `and_then`, `ok_or` and `?`.** This is rejected with `contract-refinement-not-proved` ("known: any Int"):
+   ```agl
+   var p: net.Port = 1
+   p = Int.parse(text).and_then(fn(n) { net.Port.of(n) }).ok_or(Why(text))?
+   ```
+   Two near variants check clean in the same package: the same `var` assignment with a package refinement (`type Small = Int in 0..=9`), and `let p = <same expression>` with `net.Port`. A caller of the failing function then gets a second error, `type-annotation-missing`, for one root cause.
+   Still reproduces at `b01a1f6c`.
+2. **`net.Port.of` passes the checker but cannot run.** At `b01a1f6c`, both forms check clean,
+   then `agl run` stops with exit 2.
+   ```agl
+   net.Port.of(n).ok_or(Bad)
+   ```
+   stops with "not built yet in the bootstrap interpreter: `.ok_or`, a member the checker
+   leaves untyped".
+   ```agl
+   match net.Port.of(n) { Some(p) => Ok(p), None => Err(Bad) }
+   ```
+   stops with the same text naming `.of`. Together they point at `of` itself. The same code
+   with `Positive.of(n)` runs. A guess, not checked: defect 1 may share this root.
+
+(The stale `stream.agli` comment reported at `0c571a9e` is fixed at `b01a1f6c`.)
+
+## Proposals for the handoff notes
+
+- `Receiver.close`, or a send that fails once every `Receiver` is gone (stage 5).
+- `try_send` and `try_recv`, or a documented poll idiom (stages 3 and 5).
+- `Bytes` built from `List<Byte>`, and a `Bytes` builder (stage 1).
+- `Ord` on tuples, or D-86's keyed `Heap` and `Lru` (stages 3 and 6). Ordered `Map` covers both today, at unknown cost.
+- A first-entry accessor on `Map` (`Map.first`), so the ordered-`Map` idiom does not need `seq()`.
+- Signal handling, so a server can close its listener and finish its sessions (stage 4).
+- Narrower capabilities for channels and locks, so that `send`, `recv` and `Locked.with` need no whole `Io`. Then a signature could say "no network" (the measures section).
+
+## Measures
+
+| | Code | Tests |
+| --- | --- | --- |
+| Lines (no blanks or comments) | 929 | 706 |
+| Tokens (`agl lex`, no newlines) | 7,884 | 8,967 |
+| Tests | | 44, five of them `t.forall` properties |
+| Run time | | 0.26 s wall; about 36 s wall for `--explore 300` |
+| Sleeps or mocked clocks | | Virtual sleeps only: no real waiting and no mock |
+
+Not measured yet: the Go twin and the Rust reference (tokio-rs/mini-redis). Throughput under
+the interpreter is in stage 4.
+
+## Run it
+
+```sh
+agl check
+agl test
+agl test --explore 300
+agl run -- --port 6390 --maxkeys 1000
+scripts/behaviour.sh 6390 > mini.out   # and again against redis-server, then diff
+```

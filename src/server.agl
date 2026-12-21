@@ -1,0 +1,273 @@
+module miniredis
+
+import std.bytes
+import std.net
+import std.stream
+import std.task
+import std.time
+
+// What every connection shares: the keyspace, a way to wake the task that
+// expires keys, the pub/sub hub, and the counter that names connections.
+pub type Shared = {
+  db: task.Locked<Db>,
+  wake: Sender<()>,
+  hub: Sender<HubRequest>,
+  ids: task.Locked<Int>,
+}
+
+// Serves every connection the listener accepts, each in a task of its own,
+// beside one task that expires keys and one that runs pub/sub.
+pub fn serve(io: Io, listener: take net.Listener) -> Result<(), net.Error | Cancelled> {
+  serve_limited(io, take listener, max_keys: None)
+}
+
+// As `serve`, holding at most `max_keys` keys: past it, a new key evicts
+// the least recently used.
+pub fn serve_limited(io: Io, listener: take net.Listener; max_keys: Option<Positive>)
+  -> Result<(), net.Error | Cancelled>
+{
+  let db = task.locked(io, limited_db(max_keys))
+  let (wake, woken) = task.channel<()>(io, capacity: 64)
+  let (hub_tx, hub_rx) = task.channel<HubRequest>(io, capacity: 64)
+  let shared = Shared(db: db, wake: wake, hub: hub_tx, ids: task.locked(io, 0))
+  return io.group(fn(g) -> Result<(), net.Error | Cancelled> {
+    let reaper = g.spawn(fn(rio) { expire(rio, db, woken) })
+    let pubsub = g.spawn(fn(hio) { hub(hio, hub_rx) })
+    let served = net.serve(g.io, take listener, fn(cio, take conn) {
+      session(cio, take conn, shared)
+    })
+    reaper.cancel()
+    pubsub.cancel()
+    return served
+  })
+}
+
+// The server's clock in milliseconds: the time since it started.
+fn now_ms(io: Io) -> Int {
+  io.elapsed().to_ms()
+}
+
+// What a connection waits for: bytes from its client, or a message
+// from the hub.
+type Event =
+  | Read(chunk: Option<Result<Bytes, stream.Error>>)
+  | Pushed(delivery: Option<Delivery>)
+
+// One client connection, from its first byte to its end.
+pub fn session(io: Io, conn: take net.Conn, shared: Shared) {
+  let (reader, writer) = conn.split()
+  let outcome = match shared.ids
+    .with(io, fn(mut n) {
+      n = n + 1
+      return n
+    }) {
+    Ok(id) => {
+      let (inbox, pushes) = task.channel<Delivery>(io, capacity: 64)
+      let me = Listening(id: id, channels: Set.from([]))
+      let talked = io.group(
+        fn(g) -> Result<(), stream.Error | task.Poisoned | task.Closed | Cancelled> {
+          let input = g.chunks(take reader, max: 4096)
+          return converse(g.io, input, pushes, inbox, writer, shared, me)
+        },
+      )
+      let left = shared.hub.send(io, Leave(id))
+      match (talked, left) {
+        (Err(e), _) => f"{e}",
+        (_, Err(e)) => f"{e}",
+        _ => "",
+      }
+    },
+    Err(e) => {
+      reader.close()
+      f"{e}"
+    },
+  }
+  if !outcome.is_empty() {
+    io.log.debug(f"connection ended: {outcome}")
+  }
+  match writer.finish() {
+    Ok(()) => {},
+    Err(e) => io.log.debug(f"finish failed: {e}"),
+  }
+}
+
+// Answers what the client sends and passes on what the hub pushes, until
+// the client ends the connection or sends something that is not RESP.
+fn converse(
+  io: Io,
+  input: Receiver<Result<Bytes, stream.Error>>,
+  pushes: Receiver<Delivery>,
+  inbox: Sender<Delivery>,
+  writer: stream.Writer<net.Outgoing>,
+  shared: Shared,
+  me: Listening,
+)
+  -> Result<(), stream.Error | task.Poisoned | task.Closed | Cancelled>
+{
+  var listening = me
+  var pending = Bytes.empty()
+  for {
+    let event = select {
+      chunk = input.recv(io) => Read(chunk),
+      push = pushes.recv(io) => Pushed(push),
+    }?
+    match event {
+      Read(None) => return Ok(()),
+      Read(Some(Err(e))) => return Err(e),
+      Read(Some(Ok(chunk))) => {
+        pending = bytes.concat([pending, chunk])
+        var at: Natural = 0
+        frames: for {
+          match request_at(pending, at) {
+            Ok(Some((frame, next))) => {
+              for answer in respond(
+                io,
+                shared,
+                mut listening,
+                frame,
+                Mailbox(to: inbox, from: pushes),
+              )? {
+                writer.write(encode(answer))?
+              }
+              at = next
+            },
+            Ok(None) => break frames,
+            Err(e) => {
+              writer.write(encode(Fault(f"ERR Protocol error: {e}")))?
+              return Ok(())
+            },
+          }
+        }
+        pending = pending.slice(from: at, to: pending.len())
+      },
+      Pushed(Some(Message(push))) => writer.write(encode(push_frame(push)))?,
+      Pushed(Some(Parted(_))) => {},
+      Pushed(None) => {},
+    }
+    writer.flush()?
+  }
+}
+
+// The command's name as a client writes it, for error replies.
+fn name_of(command: Command) -> String {
+  match command {
+    Ping(_) => "ping",
+    Get(_) => "get",
+    Put(key: _, ..) => "set",
+    Del(_) => "del",
+    Exists(_) => "exists",
+    Ttl(_) => "ttl",
+    Pttl(_) => "pttl",
+    Publish(channel: _, ..) => "publish",
+    Subscribe(_) => "subscribe",
+    Unsubscribe(_) => "unsubscribe",
+  }
+}
+
+// Whether a connection with subscriptions may run this command.
+fn allowed_while_subscribed(command: Command) -> Bool {
+  match command {
+    Ping(_) => true,
+    Subscribe(_) => true,
+    Unsubscribe(_) => true,
+    _ => false,
+  }
+}
+
+// The replies to one frame: one for most commands, one per channel for
+// SUBSCRIBE and UNSUBSCRIBE.
+// Both ends of a connection's inbox.
+type Mailbox = { to: Sender<Delivery>, from: Receiver<Delivery> }
+
+fn respond(io: Io, shared: Shared, me: mut Listening, frame: Frame, inbox: Mailbox)
+  -> Result<List<Frame>, task.Poisoned | task.Closed | Cancelled>
+{
+  let command = match command_of(frame) {
+    Ok(c) => c,
+    Err(e) => return Ok([Fault(f"{e}")]),
+  }
+  let subscribed = !me.channels.is_empty()
+  if subscribed && !allowed_while_subscribed(command) {
+    let name = name_of(command)
+    return Ok(
+      [
+        Fault(
+          f"ERR Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+        ),
+      ],
+    )
+  }
+  return match command {
+    Subscribe(channels) => subscribe(io, shared.hub, mut me, channels, inbox.to),
+    Unsubscribe(channels) => unsubscribe(io, shared.hub, mut me, channels, inbox.from),
+    Publish(channel, message) => Ok([publish_to(io, shared.hub, channel, message: message)?]),
+    Ping(message) => {
+      if subscribed {
+        Ok([Array([Bulk("pong".to_bytes()), Bulk(message.or(Bytes.empty()))])])
+      } else {
+        Ok([run_on_db(io, shared, command)?])
+      }
+    },
+    _ => Ok([run_on_db(io, shared, command)?]),
+  }
+}
+
+fn run_on_db(io: Io, shared: Shared, command: Command) -> Result<Frame, task.Poisoned | Cancelled> {
+  let now = now_ms(io)
+  let answer = shared.db.with(io, fn(mut d) { apply(mut d, command, now: now) })?
+  match command {
+    Put(expiry: Some(_), ..) => nudge(io, shared.wake)?,
+    _ => {},
+  }
+  return Ok(answer)
+}
+
+// Expires keys as their deadlines pass. Sleeps until the earliest deadline,
+// or until a command wakes it to look again.
+pub fn expire(io: Io, db: task.Locked<Db>, woken: Receiver<()>)
+  -> Result<(), task.Poisoned | Cancelled>
+{
+  for {
+    let now = now_ms(io)
+    let next = db.with(io, fn(mut d) {
+      let _ = purge(mut d, now: now)
+      return next_deadline(d)
+    })?
+    let open = match next {
+      Some(at) => {
+        select {
+          w = woken.recv(io) => w.is_some(),
+          _ = io.clock.after(time.ms(at - now)).recv(io) => true,
+        }?
+      },
+      None => woken.recv(io)?.is_some(),
+    }
+    if !open {
+      return Ok(())
+    }
+  }
+}
+
+// Wakes the expiry task. A plain send: a `select` between this send and a
+// zero timer would pick at random when both are ready and could drop the
+// wake. Extra wakes cost one more purge each; a full channel only makes
+// the sender wait for the expiry task, which never waits on a session.
+fn nudge(io: Io, wake: Sender<()>) -> Result<(), Cancelled> {
+  match wake.send(io, ()) {
+    Ok(()) => Ok(()),
+    Err(task.Closed) => Ok(()),
+    Err(Cancelled) => Err(Cancelled),
+  }
+}
+
+impl Show for ProtocolError {
+  fn show(self) -> String {
+    match self {
+      UnknownType(byte) => f"unknown type byte {byte}",
+      BadLength(text) => f"invalid length '{text}'",
+      BadInteger(text) => f"invalid integer '{text}'",
+      MissingCrlf => "expected CRLF after bulk data",
+      NotText => "header is not UTF-8",
+    }
+  }
+}

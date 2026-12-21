@@ -1,0 +1,200 @@
+module miniredis
+
+// Every command the server knows: one closed sum.
+pub type Command =
+  | Ping(message: Option<Bytes>)
+  | Get(key: Bytes)
+  | Put(key: Bytes, value: Bytes, expiry: Option<Expiry>)
+  | Del(keys: Keys)
+  | Exists(keys: Keys)
+  | Ttl(key: Bytes)
+  | Pttl(key: Bytes)
+  | Publish(channel: Bytes, message: Bytes)
+  | Subscribe(channels: Keys)
+  | Unsubscribe(channels: List<Bytes>)
+
+// How long a key set with `EX` or `PX` lives. The bounds keep a deadline
+// inside `Int` whatever the clock reads.
+pub type Expiry =
+  | Seconds(count: TtlSeconds)
+  | Millis(count: TtlMillis)
+
+pub type TtlSeconds = Int in 1..=1000000000000
+
+pub type TtlMillis = Int in 1..=1000000000000000
+
+// One key or more.
+pub type Keys = List<Bytes> len 1..
+
+// Why a frame is not a command. Each becomes the client's error reply.
+pub type CommandError =
+  | NotAnArray
+  | Empty
+  | Unknown(name: String)
+  | WrongArity(name: String)
+  | NotBulk
+  | Syntax
+  | BadExpiry
+  | NotInteger
+
+impl Show for CommandError {
+  fn show(self) -> String {
+    match self {
+      NotAnArray => "ERR Protocol error: expected an array of bulk strings",
+      Empty => "ERR empty command",
+      Unknown(name) => f"ERR unknown command '{name}'",
+      WrongArity(name) => f"ERR wrong number of arguments for '{name}' command",
+      NotBulk => "ERR Protocol error: expected a bulk string",
+      Syntax => "ERR syntax error",
+      BadExpiry => "ERR invalid expire time in 'set' command",
+      NotInteger => "ERR value is not an integer or out of range",
+    }
+  }
+}
+
+fn bulks(items: List<Frame>) -> Result<List<Bytes>, CommandError> {
+  var out: List<Bytes> = []
+  for item in items {
+    match item {
+      Bulk(data) => out.push(data),
+      _ => return Err(NotBulk),
+    }
+  }
+  return Ok(out)
+}
+
+// The command a client's frame asks for.
+pub fn command_of(frame: Frame) -> Result<Command, CommandError> {
+  let words = match frame {
+    Array(items) => bulks(items)?,
+    _ => return Err(NotAnArray),
+  }
+  guard let Some(head) = words.first() else {
+    return Err(Empty)
+  }
+  let name = head.to_string().or("").lower()
+  let args = words.slice(from: 1, to: words.len())
+  return match name {
+    "ping" => ping(args),
+    "get" => get(args),
+    "set" => put(args),
+    "del" => del(args),
+    "exists" => exists(args),
+    "ttl" => one_key(args, "ttl").map(fn(key) { Ttl(key) }),
+    "pttl" => one_key(args, "pttl").map(fn(key) { Pttl(key) }),
+    "publish" => publish(args),
+    "subscribe" => {
+      Keys.of(args)
+        .map(fn(channels) { Subscribe(channels) })
+        .ok_or(WrongArity("subscribe"))
+    },
+    "unsubscribe" => Ok(Unsubscribe(args)),
+    _ => Err(Unknown(name)),
+  }
+}
+
+fn ping(args: List<Bytes>) -> Result<Command, CommandError> {
+  match args.len() {
+    0 => Ok(Ping(None)),
+    1 => Ok(Ping(args.first())),
+    _ => Err(WrongArity("ping")),
+  }
+}
+
+fn one_key(args: List<Bytes>, name: String) -> Result<Bytes, CommandError> {
+  match (args.len(), args.first()) {
+    (1, Some(key)) => Ok(key),
+    _ => Err(WrongArity(name)),
+  }
+}
+
+fn publish(args: List<Bytes>) -> Result<Command, CommandError> {
+  match (args.len(), args.get(0), args.get(1)) {
+    (2, Some(channel), Some(message)) => Ok(Publish(channel: channel, message: message)),
+    _ => Err(WrongArity("publish")),
+  }
+}
+
+fn get(args: List<Bytes>) -> Result<Command, CommandError> {
+  one_key(args, "get").map(fn(key) { Get(key) })
+}
+
+// SET key value [EX seconds | PX milliseconds]
+fn put(args: List<Bytes>) -> Result<Command, CommandError> {
+  guard let Some(key) = args.get(0) else {
+    return Err(WrongArity("set"))
+  }
+  guard let Some(value) = args.get(1) else {
+    return Err(WrongArity("set"))
+  }
+  let options = args.slice(from: 2, to: args.len())
+  let expiry = match (options.len(), options.get(0), options.get(1)) {
+    (0, _, _) => None,
+    (2, Some(unit), Some(amount)) => Some(expiry_of(unit, amount: amount)?),
+    _ => return Err(Syntax),
+  }
+  return Ok(Put(key: key, value: value, expiry: expiry))
+}
+
+fn expiry_of(unit: Bytes; amount: Bytes) -> Result<Expiry, CommandError> {
+  let n = Int.parse(amount.to_string().or("")).ok_or(NotInteger)?
+  return match unit.to_string().or("").lower() {
+    "ex" => TtlSeconds.of(n)
+      .map(fn(c) { Seconds(c) })
+      .ok_or(BadExpiry),
+    "px" => TtlMillis.of(n)
+      .map(fn(c) { Millis(c) })
+      .ok_or(BadExpiry),
+    _ => Err(Syntax),
+  }
+}
+
+fn del(args: List<Bytes>) -> Result<Command, CommandError> {
+  Keys.of(args)
+    .map(fn(keys) { Del(keys) })
+    .ok_or(WrongArity("del"))
+}
+
+fn exists(args: List<Bytes>) -> Result<Command, CommandError> {
+  Keys.of(args)
+    .map(fn(keys) { Exists(keys) })
+    .ok_or(WrongArity("exists"))
+}
+
+// The frame a client sends for a command: the inverse of `command_of`.
+pub fn frame_of(command: Command) -> Frame {
+  let words = match command {
+    Ping(None) => ["PING".to_bytes()],
+    Ping(Some(message)) => ["PING".to_bytes(), message],
+    Get(key) => ["GET".to_bytes(), key],
+    Put(key, value, expiry: None) => ["SET".to_bytes(), key, value],
+    Put(key, value, expiry: Some(Seconds(n))) => [
+      "SET".to_bytes(),
+      key,
+      value,
+      "EX".to_bytes(),
+      f"{n}".to_bytes(),
+    ],
+    Put(key, value, expiry: Some(Millis(n))) => [
+      "SET".to_bytes(),
+      key,
+      value,
+      "PX".to_bytes(),
+      f"{n}".to_bytes(),
+    ],
+    Del(keys) => prepend("DEL", keys),
+    Exists(keys) => prepend("EXISTS", keys),
+    Ttl(key) => ["TTL".to_bytes(), key],
+    Pttl(key) => ["PTTL".to_bytes(), key],
+    Publish(channel, message) => ["PUBLISH".to_bytes(), channel, message],
+    Subscribe(channels) => prepend("SUBSCRIBE", channels),
+    Unsubscribe(channels) => prepend("UNSUBSCRIBE", channels),
+  }
+  return Array(words.map(fn(w) { Bulk(w) }))
+}
+
+fn prepend(name: String, rest: List<Bytes>) -> List<Bytes> {
+  var out = [name.to_bytes()]
+  out.append(rest)
+  return out
+}

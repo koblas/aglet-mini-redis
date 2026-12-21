@@ -1,0 +1,202 @@
+module miniredis
+
+import std.bytes
+
+// One RESP2 value.
+pub type Frame =
+  | Simple(text: String)
+  | Fault(text: String)
+  | Integer(value: Int)
+  | Bulk(data: Bytes)
+  | NullBulk
+  | Array(items: List<Frame>)
+  | NullArray
+
+// Why a buffer is not RESP.
+pub type ProtocolError =
+  | UnknownType(byte: Byte)
+  | BadLength(text: String)
+  | BadInteger(text: String)
+  | MissingCrlf
+  | NotText
+
+let cr: Byte = 13
+
+let lf: Byte = 10
+
+// The offset of the first CR LF at or after `from`, if the buffer holds one.
+fn find_crlf(buf: Bytes, from: Natural) -> Option<Natural> {
+  var i = from
+  while i + 1 < buf.len() {
+    if buf.get(i) == Some(cr) && buf.get(i + 1) == Some(lf) {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  return None
+}
+
+// The text of a line from `from` to its CR LF, and where the next item starts.
+fn read_line(buf: Bytes, from: Natural) -> Result<Option<(String, Natural)>, ProtocolError> {
+  guard let Some(end) = find_crlf(buf, from) else {
+    return Ok(None)
+  }
+  guard let Some(text) = buf.slice(from: from, to: end).to_string() else {
+    return Err(NotText)
+  }
+  return Ok(Some((text, end + 2)))
+}
+
+fn parse_int(text: String) -> Result<Int, ProtocolError> {
+  Int.parse(text).ok_or(BadInteger(text))
+}
+
+// Parses one frame that starts at `from`. `None` means the buffer ends
+// before the frame does; read more and try again. The `Natural` is where
+// the next frame starts.
+pub fn parse_at(buf: Bytes, from: Natural) -> Result<Option<(Frame, Natural)>, ProtocolError> {
+  guard let Some(kind) = buf.get(from) else {
+    return Ok(None)
+  }
+  guard let Some((line, next)) = read_line(buf, from + 1)? else {
+    return Ok(None)
+  }
+  return match kind {
+    43 => Ok(Some((Simple(line), next))),
+    45 => Ok(Some((Fault(line), next))),
+    58 => Ok(Some((Integer(parse_int(line)?), next))),
+    36 => parse_bulk(buf, line, next),
+    42 => parse_array(buf, line, next),
+    _ => Err(UnknownType(kind)),
+  }
+}
+
+fn parse_bulk(buf: Bytes, line: String, next: Natural)
+  -> Result<Option<(Frame, Natural)>, ProtocolError>
+{
+  let size = Int.parse(line).ok_or(BadLength(line))?
+  if size == -1 {
+    return Ok(Some((NullBulk, next)))
+  }
+  guard let Some(count) = Natural.of(size) else {
+    return Err(BadLength(line))
+  }
+  let end = next + count
+  if end + 2 > buf.len() {
+    return Ok(None)
+  }
+  if buf.get(end) != Some(cr) || buf.get(end + 1) != Some(lf) {
+    return Err(MissingCrlf)
+  }
+  return Ok(Some((Bulk(buf.slice(from: next, to: end)), end + 2)))
+}
+
+fn parse_array(buf: Bytes, line: String, next: Natural)
+  -> Result<Option<(Frame, Natural)>, ProtocolError>
+{
+  let size = Int.parse(line).ok_or(BadLength(line))?
+  if size == -1 {
+    return Ok(Some((NullArray, next)))
+  }
+  guard let Some(count) = Natural.of(size) else {
+    return Err(BadLength(line))
+  }
+  var items: List<Frame> = []
+  var at = next
+  for _ in 0..<count {
+    guard let Some((item, after)) = parse_at(buf, at)? else {
+      return Ok(None)
+    }
+    items.push(item)
+    at = after
+  }
+  return Ok(Some((Array(items), at)))
+}
+
+let star: Byte = 42
+
+let space: Byte = 32
+
+// Parses one request from a client at `from`: a RESP array, or an inline
+// command (`PING\r\n`), which redis-benchmark sends. An inline command is
+// one line of words split on spaces, each a `Bulk`; blank lines are
+// skipped, as Redis does.
+pub fn request_at(buf: Bytes, from: Natural) -> Result<Option<(Frame, Natural)>, ProtocolError> {
+  var at = from
+  for {
+    guard let Some(kind) = buf.get(at) else {
+      return Ok(None)
+    }
+    if kind == star {
+      return parse_at(buf, at)
+    }
+    guard let Some(end) = find_lf(buf, at) else {
+      return Ok(None)
+    }
+    let words = words_of(buf, from: at, to: end)
+    if words.len() > 0 {
+      return Ok(Some((Array(words), end + 1)))
+    }
+    at = end + 1
+  }
+}
+
+// The offset of the first LF at or after `from`.
+fn find_lf(buf: Bytes, from: Natural) -> Option<Natural> {
+  var i = from
+  while i < buf.len() {
+    if buf.get(i) == Some(lf) {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  return None
+}
+
+// The space-separated words of `buf` between `from` and `to`, less a
+// trailing CR, each a `Bulk`.
+fn words_of(buf: Bytes; from: Natural, to: Natural) -> List<Frame> {
+  var words: List<Frame> = []
+  var start = from
+  var i = from
+  while i <= to {
+    let byte = buf.get(i)
+    let ends = i == to || byte == Some(space) || byte == Some(cr)
+    if ends {
+      if i > start {
+        words.push(Bulk(buf.slice(from: start, to: i)))
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  return words
+}
+
+// Parses the frame at the start of `buf`.
+pub fn parse(buf: Bytes) -> Result<Option<(Frame, Natural)>, ProtocolError> {
+  parse_at(buf, 0)
+}
+
+fn line(kind: String; text: String) -> Bytes {
+  f"{kind}{text}\r\n".to_bytes()
+}
+
+// The wire form of a frame.
+pub fn encode(frame: Frame) -> Bytes {
+  match frame {
+    Simple(text) => line("+", text: text),
+    Fault(text) => line("-", text: text),
+    Integer(n) => line(":", text: f"{n}"),
+    Bulk(data) => bytes.concat([line("$", text: f"{data.len()}"), data, "\r\n".to_bytes()]),
+    NullBulk => line("$", text: "-1"),
+    Array(items) => {
+      var parts = [line("*", text: f"{items.len()}")]
+      for item in items {
+        parts.push(encode(item))
+      }
+      bytes.concat(parts)
+    },
+    NullArray => line("*", text: "-1"),
+  }
+}

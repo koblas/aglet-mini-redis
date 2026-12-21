@@ -1,0 +1,185 @@
+module miniredis
+
+import std.task
+import std.time
+
+// A message the hub delivers to one subscriber.
+pub type Push = { channel: Bytes, message: Bytes }
+
+// What arrives in a subscriber's inbox: a message, or the hub's word that
+// it has dropped the subscriber from a channel. Both travel on one
+// channel, so every message the hub counted for a channel arrives before
+// the word that the subscription is gone.
+pub type Delivery =
+  | Message(push: Push)
+  | Parted(channel: Bytes)
+
+// What a session asks of the hub. A `Locked` cell cannot hold a `Sender`,
+// so the subscriptions live in this one task, and sessions talk to it over
+// a channel.
+pub type HubRequest =
+  | Join(id: Int, channel: Bytes, inbox: Sender<Delivery>)
+  | Part(id: Int, channel: Bytes)
+  | Leave(id: Int)
+  | Send(channel: Bytes, message: Bytes, receivers: Sender<Int>)
+
+// Runs the hub until its request channel closes. A publish is delivered
+// to each subscriber's inbox in turn; the publisher learns how many.
+pub fn hub(io: Io, requests: Receiver<HubRequest>) -> Result<(), task.Closed | Cancelled> {
+  var subscribers: Map<Bytes, Map<Int, Sender<Delivery>>> = Map.from([])
+  while let Some(request) = requests.recv(io)? {
+    match request {
+      Join(id, channel, inbox) => {
+        var here = subscribers.get(channel).or(Map.from([]))
+        here.insert(id, inbox)
+        subscribers.insert(channel, here)
+      },
+      Part(id, channel) => {
+        var here = subscribers.get(channel).or(Map.from([]))
+        let gone = here.remove(id)
+        if here.is_empty() {
+          let _ = subscribers.remove(channel)
+        } else {
+          subscribers.insert(channel, here)
+        }
+        match gone {
+          Some(inbox) => {
+            let _ = deliver(io, inbox, Parted(channel))?
+          },
+          None => {},
+        }
+      },
+      Leave(id) => {
+        for channel in subscribers.keys() {
+          var here = subscribers.get(channel).or(Map.from([]))
+          if here.remove(id).is_some() {
+            if here.is_empty() {
+              let _ = subscribers.remove(channel)
+            } else {
+              subscribers.insert(channel, here)
+            }
+          }
+        }
+      },
+      Send(channel, message, receivers) => {
+        var delivered = 0
+        for (_, inbox) in subscribers.get(channel).or(Map.from([])) {
+          if deliver(io, inbox, Message(Push(channel: channel, message: message)))? {
+            delivered = delivered + 1
+          }
+        }
+        receivers.send(io, delivered)?
+      },
+    }
+  }
+  return Ok(())
+}
+
+// How long the hub waits on one subscriber's full inbox before it skips
+// the message. A `Receiver` cannot be closed and a dropped one does not
+// close its channel, so a session that has ended but not yet sent `Leave`
+// would otherwise stop the hub for good once its inbox filled.
+let slow_subscriber_ms: Int = 1000
+
+// Sends one delivery; `false` when the subscriber has gone or is too slow.
+fn deliver(io: Io, inbox: Sender<Delivery>, delivery: Delivery) -> Result<Bool, Cancelled> {
+  let sent = select {
+    r = inbox.send(io, delivery) => r.is_ok(),
+    _ = io.clock.after(time.ms(slow_subscriber_ms)).recv(io) => false,
+  }?
+  return Ok(sent)
+}
+
+// The frame a subscriber receives for a message.
+pub fn push_frame(push: Push) -> Frame {
+  Array([Bulk("message".to_bytes()), Bulk(push.channel), Bulk(push.message)])
+}
+
+// The confirmation of one subscribe or unsubscribe.
+fn confirm(kind: String, channel: Option<Bytes>; count: Natural) -> Frame {
+  let named = match channel {
+    Some(c) => Bulk(c),
+    None => NullBulk,
+  }
+  return Array([Bulk(kind.to_bytes()), named, Integer(count.to_int())])
+}
+
+// A connection's view of its own subscriptions, and its id at the hub.
+pub type Listening = { id: Int, channels: Set<Bytes> }
+
+// SUBSCRIBE: one confirmation per channel, each with the running count.
+pub fn subscribe(
+  io: Io,
+  hub: Sender<HubRequest>,
+  me: mut Listening,
+  channels: Keys,
+  inbox: Sender<Delivery>,
+)
+  -> Result<List<Frame>, task.Closed | Cancelled>
+{
+  var out: List<Frame> = []
+  for channel in channels {
+    if !me.channels.has(channel) {
+      hub.send(io, Join(id: me.id, channel: channel, inbox: inbox))?
+      me.channels.insert(channel)
+    }
+    out.push(confirm("subscribe", Some(channel), count: me.channels.len()))
+  }
+  return Ok(out)
+}
+
+// UNSUBSCRIBE: the named channels, or every channel when none is named.
+// For each channel it waits for the hub's `Parted`, passing on the
+// messages that arrive first: the hub counted them, so the client sees
+// them before the confirmation, as Redis orders them.
+pub fn unsubscribe(
+  io: Io,
+  hub: Sender<HubRequest>,
+  me: mut Listening,
+  channels: List<Bytes>,
+  inbox: Receiver<Delivery>,
+)
+  -> Result<List<Frame>, task.Closed | Cancelled>
+{
+  let named = if channels.is_empty() { me.channels.to_list() } else { channels }
+  if named.is_empty() {
+    return Ok([confirm("unsubscribe", None, count: 0)])
+  }
+  var out: List<Frame> = []
+  for channel in named {
+    if me.channels.has(channel) {
+      hub.send(io, Part(id: me.id, channel: channel))?
+      me.channels.remove(channel)
+      out.append(until_parted(io, inbox, channel)?)
+    }
+    out.push(confirm("unsubscribe", Some(channel), count: me.channels.len()))
+  }
+  return Ok(out)
+}
+
+// The messages in the inbox ahead of the hub's `Parted` for `channel`.
+fn until_parted(io: Io, inbox: Receiver<Delivery>, channel: Bytes)
+  -> Result<List<Frame>, Cancelled>
+{
+  var out: List<Frame> = []
+  while let Some(delivery) = inbox.recv(io)? {
+    match delivery {
+      Message(push) => out.push(push_frame(push)),
+      Parted(gone) => {
+        if gone == channel {
+          return Ok(out)
+        }
+      },
+    }
+  }
+  return Ok(out)
+}
+
+// PUBLISH: how many subscribers the hub delivered the message to.
+pub fn publish_to(io: Io, hub: Sender<HubRequest>, channel: Bytes; message: Bytes)
+  -> Result<Frame, task.Closed | Cancelled>
+{
+  let (tx, rx) = task.channel<Int>(io, capacity: 1)
+  hub.send(io, Send(channel: channel, message: message, receivers: tx))?
+  return Ok(Integer(rx.recv(io)?.or(0)))
+}
