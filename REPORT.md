@@ -6,8 +6,9 @@ are done. `agl test` runs 44 tests, and `agl test --explore 300` passes them und
 schedules. The server listens on a real socket and serves redis-cli and redis-benchmark,
 under `agl run` and, with two small workarounds, built with `agl build`.
 `scripts/behaviour.sh` gives the same 71 lines of output against both as against
-`redis-server`. The Go twin and the comparison with tokio-rs/mini-redis are not
-written yet.
+`redis-server`. A Go twin in `go/` gives the same 71 lines. tokio-rs/mini-redis implements
+fewer commands; on the `core` subset of the script all four servers (Redis, AGL, Go, Rust)
+give the same 38 lines.
 
 Toolchain: `aglet` at `b01a1f6c`, release build of `agl`. Stages 1–3, 5 and 6 were first built
 on `0c571a9e`, which had no real `Net`. Real TCP landed upstream in #878 and `Listener.port`
@@ -219,6 +220,38 @@ order of use.
 **Missing.** No `collections.Lru`. Workaround: `Map<Int, Bytes>` from use tick to key, plus a
 `used` tick on each entry. Like the expiry index, this works only because `Map` is ordered.
 
+## Go twin and Rust reference
+
+**Go twin** (`go/`, Go 1.27, standard library only). Written to the same command list and the
+same replies as the AGL version, including the key limit, inline commands, the subscribed-mode
+error, and the one-second skip of a slow subscriber. It is idiomatic Go rather than a
+transliteration:
+- One `sync.Mutex` around the keyspace instead of a `Locked` cell. Subscriptions live in a
+  mutex-guarded map, not in a hub task, because a Go map can hold a channel.
+- `container/heap` for deadlines and `container/list` for LRU order: the two structures AGL
+  lacks (stages 3 and 6) and stands in for with ordered `Map`s.
+- Each connection has a reader goroutine and a writer goroutine sharing one outbox channel.
+  Replies and published messages go through it, so the ordering before an UNSUBSCRIBE
+  confirmation holds as in the AGL version.
+- It stops on SIGINT or SIGTERM, which AGL cannot yet do.
+
+16 tests pass under `go test -race`. The keyspace takes time as a parameter, so expiry tests
+need no clock, as in AGL. Server tests use real loopback sockets; one test (the expiry
+goroutine) sleeps 100 ms of real time.
+
+**Rust reference** (tokio-rs/mini-redis at `3d93b42`, not vendored; build it with `cargo build
+--release` and run `mini-redis-server --port N`). It implements PING, GET, SET with EX/PX,
+PUBLISH, SUBSCRIBE and UNSUBSCRIBE. It has no DEL, EXISTS, TTL, PTTL or key limit, and it caps
+connections at 250. Against the full script it differs from Redis in three ways:
+- DEL, EXISTS and TTL reply "ERR unknown command".
+- `SET n v EX 0` replies OK where Redis rejects the expiry.
+- A SET with a bad option, or GET with no key, closes the connection instead of replying with
+  an error.
+
+`scripts/behaviour.sh PORT core` runs only what all three implement (PING, GET, SET with
+EX/PX, an unknown command, PUBLISH and one subscriber) on keys of its own. Redis, AGL built at
+`f619765b`, Go and Rust give the same 38 lines.
+
 ## Diagnostics that cost a round
 
 The model here was Claude, writing from this issue with `agl guide` read first. About 30 checker
@@ -305,8 +338,27 @@ rejected with `type-value-mismatch`.
 | Run time | | 0.26 s wall; about 36 s wall for `--explore 300` |
 | Sleeps or mocked clocks | | Virtual sleeps only: no real waiting and no mock |
 
-Not measured yet: the Go twin and the Rust reference (tokio-rs/mini-redis). Throughput against
-Redis 8.12.2 is in stage 4.
+Across the three implementations, with one tokenizer for all (identifiers, numbers, string
+literals and single punctuation characters, comments and blank lines dropped):
+
+| | AGL | Go twin | Rust reference |
+| --- | --- | --- | --- |
+| Commands | 10, plus key limit | 10, plus key limit | 6 |
+| Code lines | 925 | 710 | 1,222 |
+| Code tokens | 7,732 | 5,201 | 9,508 |
+| Test lines | 706 | 379 | 408 |
+| Test tokens | 8,280 | 3,888 | 3,483 |
+| Tests | 44 | 16 | 15 |
+| Clock in tests | Virtual, by the runtime | Time as a parameter; one real 100 ms sleep | `tokio::time::pause` |
+| Can touch the network, by signature | 16 of 62 functions (those taking `Io`) | Any function | Any function |
+
+The Rust count is the server side only: `server.rs`, `connection.rs`, `frame.rs`, `parse.rs`,
+`db.rs`, `shutdown.rs`, `lib.rs`, `cmd/` and `bin/server.rs`. Its client library and CLI are
+left out. Its tests include client tests.
+
+Go is the shortest: `container/heap`, `container/list` and a map that can hold a channel
+remove the hub task and the ordered-`Map` stand-ins. AGL's tests are longer because they
+include five generated-input properties and a simulated network.
 
 ## Run it
 
@@ -316,4 +368,7 @@ agl test
 agl test --explore 300
 agl run -- --port 6390 --maxkeys 1000
 scripts/behaviour.sh 6390 > mini.out   # and again against redis-server, then diff
+scripts/behaviour.sh 6390 core         # the subset tokio-rs/mini-redis implements
+scripts/bench.sh agl 6390 PID          # throughput, p50/p99 and memory; quiet machine only
+(cd go && go test -race ./... && go run ./cmd/miniredis --port 6393)
 ```
