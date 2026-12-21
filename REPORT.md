@@ -116,19 +116,39 @@ fixed:
 - `SET k v EX x` replied "invalid expire time". Redis says "value is not an integer or out of
   range" when the number does not parse.
 
-**Throughput** (`redis-benchmark -q`, same laptop, one run each):
+**Throughput.** `redis-benchmark -t ping,set,get --csv`, on one laptop with the client on the
+same machine, one run each. Redis 8.12.2 ran on port 6379 against `--dbnum 15`. AGL ran under
+`agl run` at aglet `a184b373`. Requests per second, with p50 latency in brackets:
 
-| Server | Clients | Pipeline | PING | SET | GET |
-| --- | --- | --- | --- | --- | --- |
-| AGL, `agl run` | 1 | 1 | 1,289 | | 1,104 |
-| AGL, `agl run` | 50 | 1 | 832 | 733 | 717 |
-| AGL, `agl run` | 50 | 16 | 9,438 | 6,963 | 7,354 |
-| `redis-server` | 50 | 1 | 36,563 | 35,087 | 33,613 |
+| Load | Command | Redis 8.12.2 | AGL | AGL / Redis |
+| --- | --- | --- | --- | --- |
+| 1 client | PING (inline) | 10,274 (0.18 ms) | 2,119 (1.71 ms) | 21% |
+| 1 client | PING | 20,000 (0.08 ms) | 7,874 (0.17 ms) | 39% |
+| 1 client | SET | 15,544 (0.11 ms) | 7,160 (0.18 ms) | 46% |
+| 1 client | GET | 9,585 (0.22 ms) | 6,977 (0.19 ms) | 73% |
+| 50 clients | PING (inline) | 80,645 (0.9 ms) | 822 (128 ms) | 1.0% |
+| 50 clients | PING | 14,859 (14.8 ms) | 857 (119 ms) | 5.8% |
+| 50 clients | SET | 21,930 (6.5 ms) | 654 (164 ms) | 3.0% |
+| 50 clients | GET | 78,740 (0.8 ms) | 699 (165 ms) | 0.9% |
+| 50 clients, pipeline 16 | PING (inline) | 934,579 (1.6 ms) | 12,932 (124 ms) | 1.4% |
+| 50 clients, pipeline 16 | PING | 1,369,863 (0.7 ms) | 12,216 (128 ms) | 0.9% |
+| 50 clients, pipeline 16 | SET | 1,204,819 (0.9 ms) | 9,575 (165 ms) | 0.8% |
+| 50 clients, pipeline 16 | GET | 1,754,386 (0.6 ms) | 10,144 (154 ms) | 0.6% |
 
-Requests per second; PING is `PING_MBULK`. The interpreter uses one full core under load, so
-the limit is evaluation cost, not waiting. One client sees a p50 of about 0.5 ms. With 50
-clients p50 grows to about 50 ms, because all sessions share one thread. The server uses
-about 19 MB resident. The compiled backend is what would make these numbers worth comparing.
+PING is `PING_MBULK`; PING (inline) is `PING_INLINE`. Requests used 3,000, 10,000 and 100,000
+per test for the three loads.
+
+- One client is bound by round trips, so AGL gets within 2–3× of Redis.
+- Under load AGL tops out near 700 requests per second unpipelined and 10,000 pipelined. The
+  interpreter uses one full core and runs every session on one thread, so p50 climbs to
+  120–165 ms.
+- Memory: AGL about 21 MB resident, Redis 8.7 MB.
+- Treat the Redis figures as rough. Its 50-client PING (14,859) and SET (21,930) are well
+  below its GET (78,740) in the same run.
+- An earlier run at aglet `b01a1f6c` gave AGL 1,104–1,289 with one client, about 6× less than
+  above. The cause was not looked into.
+- A compiled backend is what would make the comparison fair. At `b01a1f6c` it could not build
+  this package (see the gate check).
 
 **Missing.**
 - No signal handling, so the server stops only when killed. Its sockets close with the process.
@@ -254,8 +274,8 @@ rejected with `type-value-mismatch`.
 | Run time | | 0.26 s wall; about 36 s wall for `--explore 300` |
 | Sleeps or mocked clocks | | Virtual sleeps only: no real waiting and no mock |
 
-Not measured yet: the Go twin and the Rust reference (tokio-rs/mini-redis). Throughput under
-the interpreter is in stage 4.
+Not measured yet: the Go twin and the Rust reference (tokio-rs/mini-redis). Throughput against
+Redis 8.12.2 is in stage 4.
 
 ## Run it
 
