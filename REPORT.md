@@ -3,15 +3,16 @@
 The program is a Redis subset in AGL. It covers PING, GET, SET with EX/PX, DEL, EXISTS, TTL,
 PTTL, PUBLISH, SUBSCRIBE and UNSUBSCRIBE, with a key limit and LRU eviction. All six stages
 are done. `agl test` runs 44 tests, and `agl test --explore 300` passes them under 300
-schedules. Under `agl run` the server listens on a real socket and serves redis-cli and
-redis-benchmark. `scripts/behaviour.sh` gives the same 71 lines of output against it as
-against `redis-server`. The Go twin and the comparison with tokio-rs/mini-redis are not
+schedules. The server listens on a real socket and serves redis-cli and redis-benchmark,
+under `agl run` and, with two small workarounds, built with `agl build`.
+`scripts/behaviour.sh` gives the same 71 lines of output against both as against
+`redis-server`. The Go twin and the comparison with tokio-rs/mini-redis are not
 written yet.
 
 Toolchain: `aglet` at `b01a1f6c`, release build of `agl`. Stages 1–3, 5 and 6 were first built
 on `0c571a9e`, which had no real `Net`. Real TCP landed upstream in #878 and `Listener.port`
 in #886, so stage 4 needed no interpreter work. Every gate row and defect below was checked
-again at `b01a1f6c`.
+again at `b01a1f6c`. The compiled build and its benchmark are at `72f2d281`.
 
 ## Gate check
 
@@ -28,7 +29,7 @@ again at `b01a1f6c`.
 | Real `Net` under `agl run` | Not built at `0c571a9e` (`Net.listen` exited 2, decision AR-6). Built at `b01a1f6c` (#878) |
 | Stopping on a signal | Absent from the std listing |
 | `collections.Lru` | Absent |
-| Compiled backend | Absent at `0c571a9e`. At `b01a1f6c`, `agl build` stops on this package: first at a string pattern in `match`, then (in a scratch copy with each worked around) at `Int.parse`, then at `bytes.concat`, which the encoder needs. Not pursued further |
+| Compiled backend | Absent at `0c571a9e`. At `b01a1f6c`, `agl build` stopped at a string pattern in `match`, `Int.parse` and `bytes.concat`. Fixed upstream since: `.of` on a refinement (#904), a guard-let payload (#906), and `bytes.concat`, list-length `.of` and `for` over a `Map` or `Set` (#910). At `72f2d281` two gaps remain, both worked around in a scratch copy: string patterns (#891) and `Int.parse` (#890). That copy builds and passes `behaviour.sh` |
 
 ## Layout
 
@@ -118,7 +119,7 @@ fixed:
 
 **Throughput.** `redis-benchmark -t ping,set,get --csv`, on one laptop with the client on the
 same machine, one run each. Redis 8.12.2 ran on port 6379 against `--dbnum 15`. AGL ran under
-`agl run` at aglet `a184b373`. Requests per second, with p50 latency in brackets:
+`agl run` at aglet `a184b373`. Requests per second, with p95 latency in brackets:
 
 | Load | Command | Redis 8.12.2 | AGL | AGL / Redis |
 | --- | --- | --- | --- | --- |
@@ -139,16 +140,46 @@ PING is `PING_MBULK`; PING (inline) is `PING_INLINE`. Requests used 3,000, 10,00
 per test for the three loads.
 
 - One client is bound by round trips, so AGL gets within 2–3× of Redis.
-- Under load AGL tops out near 700 requests per second unpipelined and 10,000 pipelined. The
-  interpreter uses one full core and runs every session on one thread, so p50 climbs to
-  120–165 ms.
+- Under load AGL tops out near 700 requests per second unpipelined and 10,000 pipelined, and
+  p95 climbs to 120–165 ms. The interpreter runs each task on its own OS thread and passes one
+  turn between them: one loaded run of 31 s wall took 7.6 s user, 124.8 s system and 9.8 million
+  context switches.
 - Memory: AGL about 21 MB resident, Redis 8.7 MB.
 - Treat the Redis figures as rough. Its 50-client PING (14,859) and SET (21,930) are well
   below its GET (78,740) in the same run.
 - An earlier run at aglet `b01a1f6c` gave AGL 1,104–1,289 with one client, about 6× less than
   above. The cause was not looked into.
-- A compiled backend is what would make the comparison fair. At `b01a1f6c` it could not build
-  this package (see the gate check).
+
+**Compiled throughput.** At aglet `72f2d281`, the same benchmark against the `agl build` binary
+(string patterns and `Int.parse` worked around, nothing else changed). Requests per second, with
+p95 latency in brackets:
+
+| Load | Command | Redis 8.12.2 | AGL built | AGL / Redis | Built / interpreted |
+| --- | --- | --- | --- | --- | --- |
+| 1 client | PING (inline) | 29,126 (0.06 ms) | 12,821 (0.09 ms) | 44% | 6.1× |
+| 1 client | PING | 33,333 (0.03 ms) | 12,500 (0.10 ms) | 38% | 1.6× |
+| 1 client | SET | 31,915 (0.03 ms) | 12,000 (0.10 ms) | 38% | 1.7× |
+| 1 client | GET | 33,708 (0.03 ms) | 12,448 (0.10 ms) | 37% | 1.8× |
+| 50 clients | PING (inline) | 99,010 (0.96 ms) | 12,315 (7.8 ms) | 12% | 15× |
+| 50 clients | PING | 109,890 (0.57 ms) | 12,077 (8.0 ms) | 11% | 14× |
+| 50 clients | SET | 112,360 (0.55 ms) | 11,710 (8.3 ms) | 10% | 18× |
+| 50 clients | GET | 121,951 (0.46 ms) | 11,933 (8.2 ms) | 9.8% | 17× |
+| 50 clients, pipeline 16 | PING (inline) | 1,000,000 (1.8 ms) | 155,521 (9.9 ms) | 16% | 12× |
+| 50 clients, pipeline 16 | PING | 1,562,500 (0.7 ms) | 149,477 (10.4 ms) | 9.6% | 12× |
+| 50 clients, pipeline 16 | SET | 1,219,512 (0.9 ms) | 129,534 (11.9 ms) | 11% | 14× |
+| 50 clients, pipeline 16 | GET | 1,428,571 (0.8 ms) | 132,979 (11.6 ms) | 9.3% | 13× |
+
+- The built server is 12–18× the interpreter under load, and uses about 4.5 MB resident
+  against 21 MB.
+- It stays near 12,000 requests per second from 1 client to 50, and pipelining 16 gives about
+  16 times that. So the limit is reads handled per second. The process uses about 30% of one
+  core, and `sample` puts most of its one runtime thread in `kevent`. A 30-line server that
+  only answers `+PONG` shows the same ceiling (12,618 with 1 client, 12,563 with 50), so the
+  limit is in the aglet runtime, not in mini-redis. Filed as
+  [koblas/aglet#911](https://github.com/koblas/aglet/issues/911).
+- Redis ran faster in this run than in the interpreted one above, 1.7–3.5× with one client.
+  The machine was less loaded, so the built / interpreted column, which spans the two runs,
+  is rough. The AGL / Redis columns are each from one run.
 
 **Missing.**
 - No signal handling, so the server stops only when killed. Its sockets close with the process.
