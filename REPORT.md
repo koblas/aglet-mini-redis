@@ -297,8 +297,14 @@ earlier figures are one round at `f619765b`:
   starts, so about 512 connections is the most it holds, and the next one stops the whole
   program at the `net.serve` call. aglet #919 replaced this count with a charge against the
   heap limit, but #922, merged after it, removed that change, and `b4bb46ff` has the count
-  again. Whether `net.serve` should hold back or refuse a connection it has no room for is a
+  again. [koblas/aglet#925](https://github.com/koblas/aglet/pull/925) restores it: built from
+  that branch, the server answered 2,500 connections opened one by one. Whether `net.serve` should hold back or refuse a connection it has no room for is a
   separate question: [koblas/aglet#914](https://github.com/koblas/aglet/issues/914).
+- Without the limit, 1,000 connections are slow: about 4,200 SETs per second on the #925
+  branch, and the GET run ended in "Broken pipe". Each scheduling step looks at every live
+  task, so GET fell from 45,000 per second at 50 connections to 10,000 at 400, and idle
+  connections slow the busy ones too. Filed as
+  [koblas/aglet#926](https://github.com/koblas/aglet/issues/926).
 - tokio-rs/mini-redis waits for a free slot before it accepts a 251st connection.
   redis-benchmark gets "Broken pipe" and stops. Go has no limit.
 - AGL's memory per idle connection is the largest, 79 KB against Go's 32 KB, while its
