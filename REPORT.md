@@ -316,7 +316,7 @@ branch, which has no 1,024-task limit):
   against 163 and 164 before #929; Go answered all 1,000 both times. The rest got `ECONNRESET`.
   macOS queues at most 128 connections waiting to be accepted. In two of the three thrown-out
   rounds the 1,000-connection GET run gave no result, probably for this reason; 12 repeats
-  later all finished.
+  later all finished. Filed as [koblas/aglet#931](https://github.com/koblas/aglet/issues/931).
 - tokio-rs/mini-redis waits for a free slot before it accepts a 251st connection.
   redis-benchmark gets "Broken pipe" and stops. Go has no limit.
 - AGL's memory per idle connection is the largest, 79 KB against Go's 31 KB, while its
