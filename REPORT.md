@@ -280,9 +280,11 @@ as noise. Requests per second, with p50 / p99 latency in ms:
 - At 50 connections Go and Rust reach 65–75% of Redis. AGL stays at 11,800–11,900, the
   ceiling filed as [koblas/aglet#911](https://github.com/koblas/aglet/issues/911).
 - At 1,000 connections the built AGL server stops with "trap OutOfMemory: more than 1024
-  tasks at once" (`MAX_TASKS` in the aglet runtime's scheduler). Each connection takes at
-  least two tasks, its session and the reader `g.chunks` starts, so the server holds about 500
-  connections at most.
+  tasks at once". The limit is ruled (aglet decision TK-13) and the same under `agl run`. Each
+  connection takes two tasks, its session and the reader `g.chunks` starts, so a server holds
+  512 connections, and the 513th stops the whole program at the `net.serve` call. Whether
+  `net.serve` should instead hold back or refuse that connection is filed as a ruling:
+  [koblas/aglet#914](https://github.com/koblas/aglet/issues/914).
 - tokio-rs/mini-redis waits for a free slot before it accepts a 251st connection.
   redis-benchmark gets "Broken pipe" and stops. Go has no limit.
 - AGL's memory per idle connection is the largest, 79 KB against Go's 31 KB, while its
