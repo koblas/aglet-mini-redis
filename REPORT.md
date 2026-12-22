@@ -4,7 +4,7 @@ The program is a Redis subset in AGL. It covers PING, GET, SET with EX/PX, DEL, 
 PTTL, PUBLISH, SUBSCRIBE and UNSUBSCRIBE, with a key limit and LRU eviction. All six stages
 are done. `agl test` runs 44 tests, and `agl test --explore 300` passes them under 300
 schedules. The server listens on a real socket and serves redis-cli and redis-benchmark,
-under `agl run` and, with two small workarounds, built with `agl build`.
+under `agl run` and built with `agl build`.
 `scripts/behaviour.sh` gives the same 71 lines of output against both as against
 `redis-server`. A Go twin in `go/` gives the same 71 lines. tokio-rs/mini-redis implements
 fewer commands; on the `core` subset of the script all four servers (Redis, AGL, Go, Rust)
@@ -30,7 +30,7 @@ again at `b01a1f6c`. The compiled build and its benchmark are at `72f2d281`.
 | Real `Net` under `agl run` | Not built at `0c571a9e` (`Net.listen` exited 2, decision AR-6). Built at `b01a1f6c` (#878) |
 | Stopping on a signal | Absent from the std listing |
 | `collections.Lru` | Absent |
-| Compiled backend | Absent at `0c571a9e`. At `b01a1f6c`, `agl build` stopped at a string pattern in `match`, `Int.parse` and `bytes.concat`. Fixed upstream since: `.of` on a refinement (#904), a guard-let payload (#906), and `bytes.concat`, list-length `.of` and `for` over a `Map` or `Set` (#910). At `72f2d281` two gaps remain, both worked around in a scratch copy: string patterns (#891) and `Int.parse` (#890). That copy builds and passes `behaviour.sh` |
+| Compiled backend | Absent at `0c571a9e`. At `b01a1f6c`, `agl build` stopped at a string pattern in `match`, `Int.parse` and `bytes.concat`. Fixed upstream since: `.of` on a refinement (#904), a guard-let payload (#906), and `bytes.concat`, list-length `.of` and `for` over a `Map` or `Set` (#910). String patterns (#891) and `Int.parse` (#890) came last, in #912. Since `f619765b` this package builds unmodified and passes `behaviour.sh`; checked again at `b4bb46ff` |
 
 ## Layout
 
@@ -151,7 +151,7 @@ per test for the three loads.
 - An earlier run at aglet `b01a1f6c` gave AGL 1,104–1,289 with one client, about 6× less than
   above. The cause was not looked into.
 
-**Compiled throughput.** At aglet `72f2d281`, the same benchmark against the `agl build` binary
+**Compiled throughput, before the #922 fix.** At aglet `72f2d281`, the same benchmark against the `agl build` binary
 (string patterns and `Int.parse` worked around, nothing else changed). Requests per second, with
 p95 latency in brackets:
 
@@ -177,7 +177,8 @@ p95 latency in brackets:
   core, and `sample` puts most of its one runtime thread in `kevent`. A 30-line server that
   only answers `+PONG` shows the same ceiling (12,618 with 1 client, 12,563 with 50), so the
   limit is in the aglet runtime, not in mini-redis. Filed as
-  [koblas/aglet#911](https://github.com/koblas/aglet/issues/911).
+  [koblas/aglet#911](https://github.com/koblas/aglet/issues/911) and fixed in #922; the
+  four-way benchmark below has the figures since.
 - Redis ran faster in this run than in the interpreted one above, 1.7–3.5× with one client.
   The machine was less loaded, so the built / interpreted column, which spans the two runs,
   is rough. The AGL / Redis columns are each from one run.
@@ -250,44 +251,57 @@ connections at 250. Against the full script it differs from Redis in three ways:
 
 `scripts/behaviour.sh PORT core` runs only what all three implement (PING, GET, SET with
 EX/PX, an unknown command, PUBLISH and one subscriber) on keys of its own. Redis, AGL built at
-`f619765b`, Go and Rust give the same 38 lines.
+`b4bb46ff`, Go and Rust give the same 38 lines.
 
 **Four-way benchmark.** `scripts/bench.sh`: redis-benchmark SET and GET, 20,000 requests at 1
-connection and 100,000 at 50 and 1,000, one run each, client on the same laptop (10 cores).
-Redis 8.12.2 ran as a fresh `redis-server`; AGL is the `agl build` binary at `f619765b`; Go is
-built with Go 1.27.4; Rust is tokio-rs/mini-redis `--release`. **The machine was not quiet:**
-the 1-minute load average was 18 at the start and 16 at the end, from another build. A repeat
-of Rust's 50-connection rows gave 81,000 instead of 71,000, so read differences under about 15%
-as noise. Requests per second, with p50 / p99 latency in ms:
+connection and 100,000 at 50 and 1,000, client on the same laptop (10 cores). Redis 8.12.2 ran
+as a fresh `redis-server`; AGL is the `agl build` binary at aglet `b4bb46ff`; Go is built with
+Go 1.27.4; Rust is tokio-rs/mini-redis `--release`. Each figure is the median of three rounds,
+the four servers taking turns. **The machine was not quiet:** the 1-minute load average moved
+between 14 and 64, from other work. Most rows varied by 15% or less between rounds, but
+Redis's 50-connection GET ranged from 65,000 to 93,000, and Go had one slow round (36,000 at 50
+connections). Requests per second, with p50 / p99 latency in ms:
 
 | Connections | Command | Redis 8.12.2 | AGL built | Go | Rust |
 | --- | --- | --- | --- | --- | --- |
-| 1 | SET | 32,573 (0.03 / 0.06) | 12,165 (0.08 / 0.14) | 28,450 (0.03 / 0.06) | 25,773 (0.03 / 0.12) |
-| 1 | GET | 33,003 (0.02 / 0.06) | 12,203 (0.08 / 0.14) | 29,197 (0.03 / 0.06) | 32,680 (0.03 / 0.06) |
-| 50 | SET | 106,270 (0.31 / 0.72) | 11,770 (3.9 / 10.8) | 78,064 (0.38 / 0.65) | 70,822 (0.37 / 1.32) |
-| 50 | GET | 108,932 (0.26 / 0.71) | 11,943 (3.8 / 10.6) | 77,459 (0.38 / 0.64) | 72,046 (0.37 / 1.20) |
-| 1,000 | SET | 113,766 (4.4 / 16.7) | Stops: task limit | 77,101 (6.7 / 17.1) | Fails: 250 cap |
-| 1,000 | GET | 107,875 (5.0 / 19.7) | Stops: task limit | 77,459 (6.7 / 20.8) | Fails: 250 cap |
+| 1 | SET | 32,103 (0.03 / 0.07) | 27,701 (0.03 / 0.08) | 27,548 (0.03 / 0.08) | 32,733 (0.02 / 0.07) |
+| 1 | GET | 32,051 (0.02 / 0.06) | 29,412 (0.03 / 0.06) | 27,100 (0.03 / 0.06) | 33,613 (0.02 / 0.05) |
+| 50 | SET | 88,889 (0.38 / 0.73) | 43,215 (1.05 / 2.89) | 76,046 (0.38 / 0.66) | 77,700 (0.37 / 0.62) |
+| 50 | GET | 87,032 (0.37 / 0.72) | 43,840 (1.04 / 2.82) | 72,202 (0.38 / 0.87) | 78,125 (0.37 / 0.61) |
+| 1,000 | SET | 87,873 (6.6 / 16.0) | Stops: task limit | 73,801 (7.0 / 19.4) | Fails: 250 cap |
+| 1,000 | GET | 87,489 (6.6 / 16.4) | Stops: task limit | 74,405 (6.9 / 22.3) | Fails: 250 cap |
 
 | Memory (resident) | Redis 8.12.2 | AGL built | Go | Rust |
 | --- | --- | --- | --- | --- |
 | Idle | 7.0 MB | 2.1 MB | 5.4 MB | 3.3 MB |
-| Per idle connection (200 held) | 20 KB | 79 KB | 31 KB | 15 KB |
-| Peak during the benchmark | 26.6 MB | 20.4 MB (to 50 connections) | 52.0 MB | 7.0 MB (to 50 connections) |
+| Per idle connection (200 held) | 20 KB | 79 KB | 32 KB | 15 KB |
+| Peak during the benchmark | 25.3 MB | 25.5 MB (until it stopped) | 50.5 MB | 7.0 MB (to 50 connections) |
 
-- With one connection Go and Rust run at 79–99% of Redis. AGL runs at 37%, and its latency
-  is about 2.5 times theirs.
-- At 50 connections Go and Rust reach 65–75% of Redis. AGL stays at 11,800–11,900, the
-  ceiling filed as [koblas/aglet#911](https://github.com/koblas/aglet/issues/911).
-- At 1,000 connections the built AGL server stops with "trap OutOfMemory: more than 1024
-  tasks at once". The limit is ruled (aglet decision TK-13) and the same under `agl run`. Each
-  connection takes two tasks, its session and the reader `g.chunks` starts, so a server holds
-  512 connections, and the 513th stops the whole program at the `net.serve` call. Whether
-  `net.serve` should instead hold back or refuse that connection is filed as a ruling:
-  [koblas/aglet#914](https://github.com/koblas/aglet/issues/914).
+What the runtime fix changed. aglet #922 stopped polling the host at every task switch, which
+was the ceiling filed as [koblas/aglet#911](https://github.com/koblas/aglet/issues/911). The
+earlier figures are one round at `f619765b`:
+
+| Connections | Command | AGL before | AGL now | Gain |
+| --- | --- | --- | --- | --- |
+| 1 | SET | 12,165 (0.08 / 0.14) | 27,701 (0.03 / 0.08) | 2.3× |
+| 1 | GET | 12,203 (0.08 / 0.14) | 29,412 (0.03 / 0.06) | 2.4× |
+| 50 | SET | 11,770 (3.9 / 10.8) | 43,215 (1.05 / 2.89) | 3.7× |
+| 50 | GET | 11,943 (3.8 / 10.6) | 43,840 (1.04 / 2.82) | 3.7× |
+
+- With one connection AGL now runs at 86–92% of Redis, level with Go.
+- At 50 connections AGL reaches about half of Redis; Go and Rust reach 83–90%. AGL's
+  throughput now rises with load, 1.5 times from 1 connection to 50. aglet's own PONG
+  benchmark gives 61,614 at 50 connections, so part of the rest is this program's own work.
+- At 1,000 connections the built AGL server still stops with "trap OutOfMemory: more than 1024
+  tasks at once". Each connection takes two tasks, its session and the reader `g.chunks`
+  starts, so about 512 connections is the most it holds, and the next one stops the whole
+  program at the `net.serve` call. aglet #919 replaced this count with a charge against the
+  heap limit, but #922, merged after it, removed that change, and `b4bb46ff` has the count
+  again. Whether `net.serve` should hold back or refuse a connection it has no room for is a
+  separate question: [koblas/aglet#914](https://github.com/koblas/aglet/issues/914).
 - tokio-rs/mini-redis waits for a free slot before it accepts a 251st connection.
   redis-benchmark gets "Broken pipe" and stops. Go has no limit.
-- AGL's memory per idle connection is the largest, 79 KB against Go's 31 KB, while its
+- AGL's memory per idle connection is the largest, 79 KB against Go's 32 KB, while its
   idle server is the smallest.
 
 ## Diagnostics that cost a round
