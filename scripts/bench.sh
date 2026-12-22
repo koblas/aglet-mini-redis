@@ -32,7 +32,7 @@ watcher=$!
 idle=$(rss_kb)
 # 200 idle connections, each answering one PING so it is known to be
 # accepted, held for three seconds. 200 stays under tokio-rs/mini-redis's
-# 250-connection cap and under AGL's 1024-task limit.
+# 250-connection cap.
 answered_file="${TMPDIR:-/tmp}/bench-answered.$$"
 python3 -I -c '
 import socket, sys, time

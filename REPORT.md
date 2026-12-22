@@ -251,63 +251,75 @@ connections at 250. Against the full script it differs from Redis in three ways:
 
 `scripts/behaviour.sh PORT core` runs only what all three implement (PING, GET, SET with
 EX/PX, an unknown command, PUBLISH and one subscriber) on keys of its own. Redis, AGL built at
-`b4bb46ff`, Go and Rust give the same 38 lines.
+`8d1c1594`, Go and Rust give the same 38 lines.
 
 **Four-way benchmark.** `scripts/bench.sh`: redis-benchmark SET and GET, 20,000 requests at 1
 connection and 100,000 at 50 and 1,000, client on the same laptop (10 cores). Redis 8.12.2 ran
-as a fresh `redis-server`; AGL is the `agl build` binary at aglet `b4bb46ff`; Go is built with
+as a fresh `redis-server`; AGL is the `agl build` binary at aglet `8d1c1594`; Go is built with
 Go 1.27.4; Rust is tokio-rs/mini-redis `--release`. Each figure is the median of three rounds,
 the four servers taking turns. **The machine was not quiet:** the 1-minute load average moved
-between 14 and 64, from other work. Most rows varied by 15% or less between rounds, but
-Redis's 50-connection GET ranged from 65,000 to 93,000, and Go had one slow round (36,000 at 50
-connections). Requests per second, with p50 / p99 latency in ms:
+between 8 and 33, from other work, and Redis's own rows varied by up to 46% between rounds, so
+small gaps mean little. An earlier set of three rounds was thrown out: other work slowed some
+rows to a tenth. Requests per second, with p50 / p99 latency in ms:
 
 | Connections | Command | Redis 8.12.2 | AGL built | Go | Rust |
 | --- | --- | --- | --- | --- | --- |
-| 1 | SET | 32,103 (0.03 / 0.07) | 27,701 (0.03 / 0.08) | 27,548 (0.03 / 0.08) | 32,733 (0.02 / 0.07) |
-| 1 | GET | 32,051 (0.02 / 0.06) | 29,412 (0.03 / 0.06) | 27,100 (0.03 / 0.06) | 33,613 (0.02 / 0.05) |
-| 50 | SET | 88,889 (0.38 / 0.73) | 43,215 (1.05 / 2.89) | 76,046 (0.38 / 0.66) | 77,700 (0.37 / 0.62) |
-| 50 | GET | 87,032 (0.37 / 0.72) | 43,840 (1.04 / 2.82) | 72,202 (0.38 / 0.87) | 78,125 (0.37 / 0.61) |
-| 1,000 | SET | 87,873 (6.6 / 16.0) | Stops: task limit | 73,801 (7.0 / 19.4) | Fails: 250 cap |
-| 1,000 | GET | 87,489 (6.6 / 16.4) | Stops: task limit | 74,405 (6.9 / 22.3) | Fails: 250 cap |
+| 1 | SET | 32,051 (0.03 / 0.08) | 30,166 (0.03 / 0.08) | 27,816 (0.03 / 0.08) | 32,573 (0.02 / 0.08) |
+| 1 | GET | 33,956 (0.02 / 0.05) | 31,299 (0.03 / 0.06) | 28,050 (0.03 / 0.06) | 32,949 (0.02 / 0.06) |
+| 50 | SET | 87,796 (0.38 / 0.71) | 86,430 (0.50 / 1.45) | 77,340 (0.38 / 0.64) | 79,491 (0.37 / 0.63) |
+| 50 | GET | 109,409 (0.22 / 0.69) | 87,336 (0.49 / 1.44) | 77,399 (0.38 / 0.62) | 79,114 (0.37 / 0.64) |
+| 1,000 | SET | 103,199 (5.3 / 16.7) | 59,737 (15.2 / 42.5) | 75,019 (6.9 / 18.0) | Fails: 250 cap |
+| 1,000 | GET | 100,806 (5.3 / 16.6) | 61,843 (14.6 / 41.5) | 75,301 (6.9 / 17.6) | Fails: 250 cap |
 
 | Memory (resident) | Redis 8.12.2 | AGL built | Go | Rust |
 | --- | --- | --- | --- | --- |
-| Idle | 7.0 MB | 2.1 MB | 5.4 MB | 3.3 MB |
-| Per idle connection (200 held) | 20 KB | 79 KB | 32 KB | 15 KB |
-| Peak during the benchmark | 25.3 MB | 25.5 MB (until it stopped) | 50.5 MB | 7.0 MB (to 50 connections) |
+| Idle | 7.0 MB | 2.1 MB | 5.5 MB | 3.3 MB |
+| Per idle connection (200 held) | 20 KB | 79 KB | 31 KB | 15 KB |
+| Peak during the benchmark | 25.0 MB | 79.8 MB | 50.1 MB | 6.9 MB (to 50 connections) |
 
-What the runtime fix changed. aglet #922 stopped polling the host at every task switch, which
-was the ceiling filed as [koblas/aglet#911](https://github.com/koblas/aglet/issues/911). The
-earlier figures are one round at `f619765b`:
+What the runtime fixes changed. aglet #922 stopped polling the host at every task switch
+([koblas/aglet#911](https://github.com/koblas/aglet/issues/911)).
+[koblas/aglet#929](https://github.com/koblas/aglet/pull/929) then stopped looking at every live
+task at each scheduling step ([koblas/aglet#926](https://github.com/koblas/aglet/issues/926)).
+This program's source did not change. Requests per second at each step; the `f619765b` column is
+one round, the others medians of three:
 
-| Connections | Command | AGL before | AGL now | Gain |
-| --- | --- | --- | --- | --- |
-| 1 | SET | 12,165 (0.08 / 0.14) | 27,701 (0.03 / 0.08) | 2.3× |
-| 1 | GET | 12,203 (0.08 / 0.14) | 29,412 (0.03 / 0.06) | 2.4× |
-| 50 | SET | 11,770 (3.9 / 10.8) | 43,215 (1.05 / 2.89) | 3.7× |
-| 50 | GET | 11,943 (3.8 / 10.6) | 43,840 (1.04 / 2.82) | 3.7× |
+| Connections | Command | `f619765b` | `b4bb46ff` (#922) | `8d1c1594` (#929) | Gain overall |
+| --- | --- | --- | --- | --- | --- |
+| 1 | SET | 12,165 | 27,701 | 30,166 | 2.5× |
+| 1 | GET | 12,203 | 29,412 | 31,299 | 2.6× |
+| 50 | SET | 11,770 | 43,215 | 86,430 | 7.3× |
+| 50 | GET | 11,943 | 43,840 | 87,336 | 7.3× |
 
-- With one connection AGL now runs at 86–92% of Redis, level with Go.
-- At 50 connections AGL reaches about half of Redis; Go and Rust reach 83–90%. AGL's
-  throughput now rises with load, 1.5 times from 1 connection to 50. aglet's own PONG
-  benchmark gives 61,614 at 50 connections, so part of the rest is this program's own work.
-- At 1,000 connections the built AGL server still stops with "trap OutOfMemory: more than 1024
-  tasks at once". Each connection takes two tasks, its session and the reader `g.chunks`
-  starts, so about 512 connections is the most it holds, and the next one stops the whole
-  program at the `net.serve` call. aglet #919 replaced this count with a charge against the
-  heap limit, but #922, merged after it, removed that change, and `b4bb46ff` has the count
-  again. [koblas/aglet#925](https://github.com/koblas/aglet/pull/925) restores it: built from
-  that branch, the server answered 2,500 connections opened one by one. Whether `net.serve` should hold back or refuse a connection it has no room for is a
-  separate question: [koblas/aglet#914](https://github.com/koblas/aglet/issues/914).
-- Without the limit, 1,000 connections are slow: about 4,200 SETs per second on the #925
-  branch, and the GET run ended in "Broken pipe". Each scheduling step looks at every live
-  task, so GET fell from 45,000 per second at 50 connections to 10,000 at 400, and idle
-  connections slow the busy ones too. Filed as
-  [koblas/aglet#926](https://github.com/koblas/aglet/issues/926).
+How GET holds up as connections are added, just before and after #929 (two runs each, taking
+turns with Go; "before" is the [koblas/aglet#925](https://github.com/koblas/aglet/pull/925)
+branch, which has no 1,024-task limit):
+
+| Connections | AGL before #929 | AGL at `8d1c1594` | Go |
+| --- | --- | --- | --- |
+| 50 | 44,643 and 41,265 | 83,333 and 87,464 | 75,000 and 73,892 |
+| 200 | 18,951 and 18,462 | 74,813 and 85,960 | 79,156 and 74,813 |
+| 400 | 10,017 and 9,868 | 75,949 and 68,650 | 75,567 and 72,816 |
+| 1,000 | "Broken pipe" both times | 66,964 and 63,425 | 80,214 and 75,949 |
+| 50, with 400 more idle | 5,554 and 5,763 | 75,949 and 87,977 | 73,171 and 76,336 |
+
+- With one connection AGL runs at 92–94% of Redis. At 50 it is ahead of Go and Rust, by
+  9–13%, with a p99 latency over twice theirs.
+- At 1,000 connections AGL reaches about 60% of Redis and 80% of Go, with a p99 of 42 ms against
+  Go's 18 ms.
+- The 1,024-task limit, which stopped this server at about 512 connections, is gone since #925.
+  The server at `8d1c1594` answered 2,500 connections opened one by one. Tasks are now charged
+  against the heap limit, so a limit remains, further out. Whether `net.serve` should hold back
+  or refuse a connection it has no room for is a separate question:
+  [koblas/aglet#914](https://github.com/koblas/aglet/issues/914).
+- A burst of 1,000 clients connecting at once is still partly refused: AGL answered 696 and 664,
+  against 163 and 164 before #929; Go answered all 1,000 both times. The rest got `ECONNRESET`.
+  macOS queues at most 128 connections waiting to be accepted. In two of the three thrown-out
+  rounds the 1,000-connection GET run gave no result, probably for this reason; 12 repeats
+  later all finished.
 - tokio-rs/mini-redis waits for a free slot before it accepts a 251st connection.
   redis-benchmark gets "Broken pipe" and stops. Go has no limit.
-- AGL's memory per idle connection is the largest, 79 KB against Go's 32 KB, while its
+- AGL's memory per idle connection is the largest, 79 KB against Go's 31 KB, while its
   idle server is the smallest.
 
 ## Diagnostics that cost a round
