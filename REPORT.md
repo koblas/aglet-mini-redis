@@ -340,7 +340,7 @@ branch, which has no 1,024-task limit):
 - Most of the p99 gap comes from the runtime picking the next ready task at random. With a
   throwaway patch that runs the oldest first, GET p99 fell from 1.58 to 0.90 ms at 50
   connections and from 40.7 to 23.4 ms at 1,000. Filed as
-  [koblas/aglet#980](https://github.com/koblas/aglet/issues/980).
+  [koblas/aglet#980](https://github.com/koblas/aglet/issues/980); see the PONG table below.
 - The 1,024-task limit, which stopped this server at about 512 connections, is gone since #925.
   The server at `8d1c1594` answered 2,500 connections opened one by one. Tasks are now charged
   against the heap limit, so a limit remains, further out. Whether `net.serve` should hold back
@@ -358,6 +358,32 @@ branch, which has no 1,024-task limit):
   redis-benchmark gets "Broken pipe" and stops. Go has no limit.
 - AGL's memory per idle connection is the largest, 79 KB against Go's 33 KB, while its
   idle server is the smallest.
+
+**Latency without the store.** A server that only answers PING (`bench/suite/net-pong` in aglet)
+and its Go twin separate the runtime's share from this program's. `redis-benchmark -t
+ping_mbulk`, 100,000 requests, medians of seven rounds with the servers taking turns, AGL at
+`140d9fa1`. "Oldest first" is the throwaway patch from #980:
+
+| Connections | Server | Requests/s | p50 | p99 | p99 over the rounds |
+| --- | --- | --- | --- | --- | --- |
+| 50 | AGL | 106,157 | 0.34 ms | 0.87 ms | 0.83 to 0.93 |
+| 50 | AGL, oldest first | 110,619 | 0.29 ms | 0.64 ms | 0.63 to 0.65 |
+| 50 | Go | 78,309 | 0.38 ms | 0.64 ms | 0.62 to 0.66 |
+| 50 | Go, one thread | 100,301 | 0.32 ms | 0.85 ms | 0.85 to 0.87 |
+| 50 | Redis | 105,932 | 0.29 ms | 0.68 ms | 0.67 to 0.70 |
+| 1,000 | AGL | 89,526 | 10.1 ms | 29.2 ms | 28.3 to 30.3 |
+| 1,000 | AGL, oldest first | 90,416 | 11.0 ms | 13.7 ms | 13.1 to 37.6 |
+| 1,000 | Go | 79,051 | 6.8 ms | 12.2 ms | 11.3 to 12.6 |
+| 1,000 | Go, one thread | 103,413 | 5.7 ms | 8.8 ms | 8.1 to 12.7 |
+| 1,000 | Redis | 109,051 | 5.2 ms | 9.4 ms | 7.5 to 10.1 |
+
+- AGL's p99 is 1.4 times Go's at 50 connections and 2.4 times at 1,000. The patch brings it
+  level at 50 and within 13% at 1,000, with no loss of throughput.
+- p50 is no worse than Go's at 50 connections but 1.5 times Go's at 1,000, and the patch does
+  not help. A likely cause, not tested, is that each AGL request takes two scheduler turns, the
+  reader task and then the session, where Go reads and replies in one.
+- The 1-minute load average fell from 31 to 9 during the run, yet the rounds agree closely,
+  except one slow round for the patch at 1,000 connections.
 
 ## Diagnostics that cost a round
 
