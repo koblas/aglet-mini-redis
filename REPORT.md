@@ -337,6 +337,10 @@ branch, which has no 1,024-task limit):
   Rust, within 5%, but its p99 latency is about 2.5 times theirs.
 - At 1,000 connections AGL reaches about 70% of Redis and 75% of Go, with a p99 of 43–47 ms
   against Go's 12–14 ms.
+- Most of the p99 gap comes from the runtime picking the next ready task at random. With a
+  throwaway patch that runs the oldest first, GET p99 fell from 1.58 to 0.90 ms at 50
+  connections and from 40.7 to 23.4 ms at 1,000. Filed as
+  [koblas/aglet#980](https://github.com/koblas/aglet/issues/980).
 - The 1,024-task limit, which stopped this server at about 512 connections, is gone since #925.
   The server at `8d1c1594` answered 2,500 connections opened one by one. Tasks are now charged
   against the heap limit, so a limit remains, further out. Whether `net.serve` should hold back
