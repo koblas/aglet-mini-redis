@@ -1,6 +1,7 @@
 module miniredis
 
 import std.bytes
+import std.collections
 import std.net
 import std.stream
 import std.task
@@ -63,13 +64,11 @@ pub fn session(io: Io, conn: take net.Conn, shared: Shared) {
     }) {
     Ok(id) => {
       let (inbox, pushes) = task.channel<Delivery>(io, capacity: 64)
-      let me = Listening(id: id, channels: Set.from([]))
-      let talked = io.group(
-        fn(g) -> Result<(), stream.Error | task.Poisoned | task.Closed | Cancelled> {
-          let input = g.chunks(take reader, max: 4096)
-          return converse(g.io, input, pushes, inbox, writer, shared, me)
-        },
-      )
+      let me = Listening(id: id, channels: collections.SortedSet.empty())
+      let talked = io.group(fn(g) -> Result<(), stream.Error | task.Closed | Cancelled> {
+        let input = g.chunks(take reader, max: 4096)
+        return converse(g.io, input, pushes, inbox, writer, shared, me)
+      })
       let left = shared.hub.send(io, Leave(id))
       match (talked, left) {
         (Err(e), _) => f"{e}",
@@ -102,7 +101,7 @@ fn converse(
   shared: Shared,
   me: Listening,
 )
-  -> Result<(), stream.Error | task.Poisoned | task.Closed | Cancelled>
+  -> Result<(), stream.Error | task.Closed | Cancelled>
 {
   var listening = me
   var pending = Bytes.empty()
@@ -180,7 +179,7 @@ fn allowed_while_subscribed(command: Command) -> Bool {
 type Mailbox = { to: Sender<Delivery>, from: Receiver<Delivery> }
 
 fn respond(io: Io, shared: Shared, me: mut Listening, frame: Frame, inbox: Mailbox)
-  -> Result<List<Frame>, task.Poisoned | task.Closed | Cancelled>
+  -> Result<List<Frame>, task.Closed | Cancelled>
 {
   let command = match command_of(frame) {
     Ok(c) => c,
@@ -212,7 +211,7 @@ fn respond(io: Io, shared: Shared, me: mut Listening, frame: Frame, inbox: Mailb
   }
 }
 
-fn run_on_db(io: Io, shared: Shared, command: Command) -> Result<Frame, task.Poisoned | Cancelled> {
+fn run_on_db(io: Io, shared: Shared, command: Command) -> Result<Frame, Cancelled> {
   let now = now_ms(io)
   let answer = shared.db.with(io, fn(mut d) { apply(mut d, command, now: now) })?
   match command {
@@ -224,9 +223,7 @@ fn run_on_db(io: Io, shared: Shared, command: Command) -> Result<Frame, task.Poi
 
 // Expires keys as their deadlines pass. Sleeps until the earliest deadline,
 // or until a command wakes it to look again.
-pub fn expire(io: Io, db: task.Locked<Db>, woken: Receiver<()>)
-  -> Result<(), task.Poisoned | Cancelled>
-{
+pub fn expire(io: Io, db: task.Locked<Db>, woken: Receiver<()>) -> Result<(), Cancelled> {
   for {
     let now = now_ms(io)
     let next = db.with(io, fn(mut d) {
@@ -260,14 +257,14 @@ fn nudge(io: Io, wake: Sender<()>) -> Result<(), Cancelled> {
   }
 }
 
-impl Show for ProtocolError {
-  fn show(self) -> String {
-    match self {
-      UnknownType(byte) => f"unknown type byte {byte}",
-      BadLength(text) => f"invalid length '{text}'",
-      BadInteger(text) => f"invalid integer '{text}'",
-      MissingCrlf => "expected CRLF after bulk data",
-      NotText => "header is not UTF-8",
-    }
+pub fn ProtocolError.show(self) -> String {
+  match self {
+    UnknownType(byte) => f"unknown type byte {byte}",
+    BadLength(text) => f"invalid length '{text}'",
+    BadInteger(text) => f"invalid integer '{text}'",
+    MissingCrlf => "expected CRLF after bulk data",
+    NotText => "header is not UTF-8",
   }
 }
+
+impl Show for ProtocolError

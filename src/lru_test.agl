@@ -19,6 +19,7 @@ fn read(db: mut Db, key: String) -> Frame {
 fn names(db: Db) -> List<String> {
   db.data.keys()
     .map(fn(k) { k.to_string().or("?") })
+    .sort()
 }
 
 fn test_a_new_key_past_the_limit_evicts_the_oldest(t: Test) {

@@ -108,11 +108,11 @@ fn test_an_earlier_deadline_wakes_the_reaper(t: Test) -> Result<(), net.Error | 
 // The expiry task itself, watched through the keyspace: a later SET with
 // an earlier deadline wakes it, and it removes the key from memory, not
 // only from view.
-fn test_the_reaper_removes_keys_from_memory(t: Test) -> Result<(), task.Poisoned | Cancelled> {
+fn test_the_reaper_removes_keys_from_memory(t: Test) -> Result<(), Cancelled> {
   let db = task.locked(t.io, empty_db())
   let (wake, woken) = task.channel<()>(t.io, capacity: 64)
   let held = t.io
-    .group(fn(g) -> Result<List<Bytes>, task.Poisoned | Cancelled> {
+    .group(fn(g) -> Result<List<Bytes>, Cancelled> {
       let reaper = g.spawn(fn(rio) { expire(rio, db, woken) })
       let late = px("late", value: "v", ms: 3600000)
       let soon = px("soon", value: "v", ms: 10)

@@ -37,20 +37,20 @@ pub type CommandError =
   | BadExpiry
   | NotInteger
 
-impl Show for CommandError {
-  fn show(self) -> String {
-    match self {
-      NotAnArray => "ERR Protocol error: expected an array of bulk strings",
-      Empty => "ERR empty command",
-      Unknown(name) => f"ERR unknown command '{name}'",
-      WrongArity(name) => f"ERR wrong number of arguments for '{name}' command",
-      NotBulk => "ERR Protocol error: expected a bulk string",
-      Syntax => "ERR syntax error",
-      BadExpiry => "ERR invalid expire time in 'set' command",
-      NotInteger => "ERR value is not an integer or out of range",
-    }
+pub fn CommandError.show(self) -> String {
+  match self {
+    NotAnArray => "ERR Protocol error: expected an array of bulk strings",
+    Empty => "ERR empty command",
+    Unknown(name) => f"ERR unknown command '{name}'",
+    WrongArity(name) => f"ERR wrong number of arguments for '{name}' command",
+    NotBulk => "ERR Protocol error: expected a bulk string",
+    Syntax => "ERR syntax error",
+    BadExpiry => "ERR invalid expire time in 'set' command",
+    NotInteger => "ERR value is not an integer or out of range",
   }
 }
+
+impl Show for CommandError
 
 fn bulks(items: List<Frame>) -> Result<List<Bytes>, CommandError> {
   var out: List<Bytes> = []

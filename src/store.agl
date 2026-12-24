@@ -1,12 +1,14 @@
 module miniredis
 
+import std.collections
+
 // A stored value, the time it expires, in milliseconds on the server's
 // clock, if it does, and the tick of its last use.
 pub type Entry = { value: Bytes, deadline: Option<Int>, used: Int }
 
-// The keyspace, with two indexes. `Map` keeps its keys in order, so each
-// index's first entry is its smallest, and the pair stands in for a heap
-// and an LRU list:
+// The keyspace, with two indexes. Each is a `SortedMap`, so its first
+// entry is its smallest, and the pair stands in for a heap and an LRU
+// list:
 // - `expiries`, deadline to the keys set to expire then. An entry may be
 //   stale (the key was overwritten or deleted); `purge` checks each.
 // - `recency`, tick of last use to key, exact: every change to a key's
@@ -15,8 +17,8 @@ pub type Entry = { value: Bytes, deadline: Option<Int>, used: Int }
 // evicts the least recently used.
 pub type Db = {
   data: Map<Bytes, Entry>,
-  expiries: Map<Int, List<Bytes>>,
-  recency: Map<Int, Bytes>,
+  expiries: collections.SortedMap<Int, List<Bytes>>,
+  recency: collections.SortedMap<Int, Bytes>,
   tick: Int,
   limit: Option<Positive>,
 }
@@ -26,7 +28,13 @@ pub fn empty_db() -> Db {
 }
 
 pub fn limited_db(limit: Option<Positive>) -> Db {
-  Db(data: Map.from([]), expiries: Map.from([]), recency: Map.from([]), tick: 0, limit: limit)
+  Db(
+    data: Map.from([]),
+    expiries: collections.SortedMap.empty(),
+    recency: collections.SortedMap.empty(),
+    tick: 0,
+    limit: limit,
+  )
 }
 
 // Takes `key` out of the keyspace and its recency index.
@@ -58,7 +66,7 @@ fn make_room(db: mut Db) {
     return
   }
   while db.data.len() >= limit {
-    guard let Some((_, oldest)) = db.recency.seq().first() else {
+    guard let Some((_, oldest)) = db.recency.first() else {
       return
     }
     let _ = forget(mut db, oldest)
@@ -165,7 +173,7 @@ fn remaining(db: Db, key: Bytes; now: Int, unit: Positive) -> Int {
 pub fn purge(db: mut Db; now: Int) -> Natural {
   var removed: Natural = 0
   for {
-    guard let Some((at, keys)) = db.expiries.seq().first() else {
+    guard let Some((at, keys)) = db.expiries.first() else {
       return removed
     }
     if at > now {
@@ -188,7 +196,6 @@ pub fn purge(db: mut Db; now: Int) -> Natural {
 
 // How long until the earliest deadline, if any key is set to expire.
 pub fn next_deadline(db: Db) -> Option<Int> {
-  db.expiries.seq()
-    .first()
+  db.expiries.first()
     .map(fn((at, _)) { at })
 }

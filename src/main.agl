@@ -9,13 +9,13 @@ type Settings = { port: net.Port, max_keys: Option<Positive> }
 pub type Usage =
   | Usage(reason: String)
 
-impl Show for Usage {
-  fn show(self) -> String {
-    match self {
-      Usage(reason) => f"usage: miniredis [--port N] [--maxkeys N]: {reason}",
-    }
+pub fn Usage.show(self) -> String {
+  match self {
+    Usage(reason) => f"usage: miniredis [--port N] [--maxkeys N]: {reason}",
   }
 }
+
+impl Show for Usage
 
 fn port_of(text: String) -> Result<net.Port, Usage> {
   guard let Some(n) = Int.parse(text) else {

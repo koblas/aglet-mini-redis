@@ -1,5 +1,6 @@
 module miniredis
 
+import std.collections
 import std.task
 import std.time
 
@@ -105,7 +106,7 @@ fn confirm(kind: String, channel: Option<Bytes>; count: Natural) -> Frame {
 }
 
 // A connection's view of its own subscriptions, and its id at the hub.
-pub type Listening = { id: Int, channels: Set<Bytes> }
+pub type Listening = { id: Int, channels: collections.SortedSet<Bytes> }
 
 // SUBSCRIBE: one confirmation per channel, each with the running count.
 pub fn subscribe(
