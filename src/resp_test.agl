@@ -82,6 +82,29 @@ fn test_command_errors(t: Test) {
   t.equal(command_of(Array([Bulk(wire("GET")), Integer(1)])), want: Err(NotBulk))
 }
 
+// The words of a request as a frame.
+fn request(words: List<String>) -> Frame {
+  Array(words.map(fn(w) { Bulk(wire(w)) }))
+}
+
+fn test_command_word_counts(t: Test) {
+  t.equal(command_of(request(["GET", "a", "b"])), want: Err(WrongArity("get")))
+  t.equal(command_of(request(["PING", "a", "b"])), want: Err(WrongArity("ping")))
+  t.equal(command_of(request(["SET", "k"])), want: Err(WrongArity("set")))
+  t.equal(command_of(request(["SET", "k", "v", "EX"])), want: Err(Syntax))
+  t.equal(command_of(request(["SET", "k", "v", "EX", "1", "x"])), want: Err(Syntax))
+  t.equal(command_of(request(["PUBLISH", "c"])), want: Err(WrongArity("publish")))
+  t.equal(command_of(request(["DEL"])), want: Err(WrongArity("del")))
+  t.equal(command_of(request(["SUBSCRIBE"])), want: Err(WrongArity("subscribe")))
+  t.equal(command_of(request(["UNSUBSCRIBE"])), want: Ok(Unsubscribe([])))
+}
+
+// A word that is not a bulk string is reported before the word count.
+fn test_not_bulk_comes_before_arity(t: Test) {
+  t.equal(command_of(Array([Bulk(wire("GET")), Integer(1), Integer(2)])), want: Err(NotBulk))
+  t.equal(command_of(Array([Integer(1)])), want: Err(NotBulk))
+}
+
 fn test_inline_requests(t: Test) {
   t.equal(request_at(wire("PING\r\n"), 0), want: Ok(Some((Array([Bulk(wire("PING"))]), 6))))
   t.equal(

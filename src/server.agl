@@ -126,25 +126,42 @@ fn converse(
                 frame,
                 Mailbox(to: inbox, from: pushes),
               )? {
-                writer.write(encode(answer))?
+                reply(writer, answer)?
               }
               at = next
             },
             Ok(None) => break frames,
             Err(e) => {
-              writer.write(encode(Fault(f"ERR Protocol error: {e}")))?
+              reply(writer, Fault(f"ERR Protocol error: {e}"))?
               return Ok(())
             },
           }
         }
         pending = pending.slice(from: at, to: pending.len())
       },
-      Pushed(Some(Message(push))) => writer.write(encode(push_frame(push)))?,
+      Pushed(Some(Message(push))) => reply(writer, push_frame(push))?,
       Pushed(Some(Parted(_))) => {},
       Pushed(None) => {},
     }
     writer.flush()?
   }
+}
+
+// Writes one reply to the connection's buffer. A bulk string, the reply to
+// GET, goes in pieces, which saves joining them up first as `encode` does.
+fn reply(writer: stream.Writer<net.Outgoing>, frame: Frame)
+  -> Result<(), stream.Error | Cancelled>
+{
+  match frame {
+    Bulk(data) => {
+      writer.write("$".to_bytes())?
+      writer.write(f"{data.len()}\r\n".to_bytes())?
+      writer.write(data)?
+      writer.write("\r\n".to_bytes())?
+    },
+    _ => writer.write(encode(frame))?,
+  }
+  return Ok(())
 }
 
 // The command's name as a client writes it, for error replies.

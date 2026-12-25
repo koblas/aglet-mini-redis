@@ -52,85 +52,95 @@ pub fn CommandError.show(self) -> String {
 
 impl Show for CommandError
 
-fn bulks(items: List<Frame>) -> Result<List<Bytes>, CommandError> {
+// The word at `at`, if the request has that many.
+fn word(items: List<Frame>, at: Natural) -> Option<Bytes> {
+  match items.get(at) {
+    Some(Bulk(data)) => Some(data),
+    _ => None,
+  }
+}
+
+// Every word after the command's name. Only the commands that take any
+// number of words need this list; the rest read theirs with `word`.
+fn args_of(items: List<Frame>) -> List<Bytes> {
   var out: List<Bytes> = []
-  for item in items {
-    match item {
-      Bulk(data) => out.push(data),
-      _ => return Err(NotBulk),
+  for at in 1..<items.len() {
+    match word(items, at) {
+      Some(data) => out.push(data),
+      None => {},
     }
   }
-  return Ok(out)
+  return out
 }
 
 // The command a client's frame asks for.
 pub fn command_of(frame: Frame) -> Result<Command, CommandError> {
-  let words = match frame {
-    Array(items) => bulks(items)?,
+  let items = match frame {
+    Array(items) => items,
     _ => return Err(NotAnArray),
   }
-  guard let Some(head) = words.first() else {
+  for item in items {
+    match item {
+      Bulk(_) => {},
+      _ => return Err(NotBulk),
+    }
+  }
+  guard let Some(head) = word(items, 0) else {
     return Err(Empty)
   }
   let name = head.to_string().or("").lower()
-  let args = words.slice(from: 1, to: words.len())
   return match name {
-    "ping" => ping(args),
-    "get" => get(args),
-    "set" => put(args),
-    "del" => del(args),
-    "exists" => exists(args),
-    "ttl" => one_key(args, "ttl").map(fn(key) { Ttl(key) }),
-    "pttl" => one_key(args, "pttl").map(fn(key) { Pttl(key) }),
-    "publish" => publish(args),
+    "ping" => ping(items),
+    "get" => one_key(items, "get").map(fn(key) { Get(key) }),
+    "set" => put(items),
+    "del" => del(args_of(items)),
+    "exists" => exists(args_of(items)),
+    "ttl" => one_key(items, "ttl").map(fn(key) { Ttl(key) }),
+    "pttl" => one_key(items, "pttl").map(fn(key) { Pttl(key) }),
+    "publish" => publish(items),
     "subscribe" => {
-      Keys.of(args)
+      Keys.of(args_of(items))
         .map(fn(channels) { Subscribe(channels) })
         .ok_or(WrongArity("subscribe"))
     },
-    "unsubscribe" => Ok(Unsubscribe(args)),
+    "unsubscribe" => Ok(Unsubscribe(args_of(items))),
     _ => Err(Unknown(name)),
   }
 }
 
-fn ping(args: List<Bytes>) -> Result<Command, CommandError> {
-  match args.len() {
-    0 => Ok(Ping(None)),
-    1 => Ok(Ping(args.first())),
+fn ping(items: List<Frame>) -> Result<Command, CommandError> {
+  match items.len() {
+    1 => Ok(Ping(None)),
+    2 => Ok(Ping(word(items, 1))),
     _ => Err(WrongArity("ping")),
   }
 }
 
-fn one_key(args: List<Bytes>, name: String) -> Result<Bytes, CommandError> {
-  match (args.len(), args.first()) {
-    (1, Some(key)) => Ok(key),
+fn one_key(items: List<Frame>, name: String) -> Result<Bytes, CommandError> {
+  match (items.len(), word(items, 1)) {
+    (2, Some(key)) => Ok(key),
     _ => Err(WrongArity(name)),
   }
 }
 
-fn publish(args: List<Bytes>) -> Result<Command, CommandError> {
-  match (args.len(), args.get(0), args.get(1)) {
-    (2, Some(channel), Some(message)) => Ok(Publish(channel: channel, message: message)),
+fn publish(items: List<Frame>) -> Result<Command, CommandError> {
+  match (items.len(), word(items, 1), word(items, 2)) {
+    (3, Some(channel), Some(message)) => Ok(Publish(channel: channel, message: message)),
     _ => Err(WrongArity("publish")),
   }
 }
 
-fn get(args: List<Bytes>) -> Result<Command, CommandError> {
-  one_key(args, "get").map(fn(key) { Get(key) })
-}
-
 // SET key value [EX seconds | PX milliseconds]
-fn put(args: List<Bytes>) -> Result<Command, CommandError> {
-  guard let Some(key) = args.get(0) else {
+fn put(items: List<Frame>) -> Result<Command, CommandError> {
+  guard let Some(key) = word(items, 1) else {
     return Err(WrongArity("set"))
   }
-  guard let Some(value) = args.get(1) else {
+  guard let Some(value) = word(items, 2) else {
     return Err(WrongArity("set"))
   }
-  let options = args.slice(from: 2, to: args.len())
-  let expiry = match (options.len(), options.get(0), options.get(1)) {
-    (0, _, _) => None,
-    (2, Some(unit), Some(amount)) => Some(expiry_of(unit, amount: amount)?),
+  let expiry = match (items.len(), word(items, 3), word(items, 4)) {
+    (3, _, _) => None,
+    (5, Some(unit), Some(amount)) => Some(expiry_of(unit, amount: amount)?),
     _ => return Err(Syntax),
   }
   return Ok(Put(key: key, value: value, expiry: expiry))
